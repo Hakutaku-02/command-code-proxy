@@ -1,0 +1,116 @@
+// Package config 管理网关轻量配置与配置目录解析。
+package config
+
+import (
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+)
+
+const (
+	DefaultListenHost = "127.0.0.1"
+	DefaultPort       = 11459
+	DefaultCCVersion  = "1.62.1"
+	configFileName    = "proxy_gui_config.json"
+)
+
+// Config 保存桌面端网关的可持久化设置。
+type Config struct {
+	ListenHost         string `json:"listen_host"`
+	Port               int    `json:"port"`
+	AutoStartProxy     bool   `json:"auto_start_proxy"`
+	CloseToTray        bool   `json:"close_to_tray"`
+	CommandCodeVersion string `json:"command_code_version"`
+}
+
+// Default 返回开箱即用的默认配置。
+func Default() Config {
+	return Config{
+		ListenHost:         DefaultListenHost,
+		Port:               DefaultPort,
+		AutoStartProxy:     true,
+		CloseToTray:        true,
+		CommandCodeVersion: DefaultCCVersion,
+	}
+}
+
+// Normalize 校验并补齐空字段，保证配置始终处于可用范围。
+func (c *Config) Normalize() {
+	if c.ListenHost == "" {
+		c.ListenHost = DefaultListenHost
+	}
+	if c.Port <= 0 || c.Port > 65535 {
+		c.Port = DefaultPort
+	}
+	if c.CommandCodeVersion == "" {
+		c.CommandCodeVersion = DefaultCCVersion
+	}
+}
+
+// ResolveDir 返回配置根目录，优先读取 CMDC_PAK_CONFIG_DIR（方便测试隔离），
+// 否则使用系统配置目录下的 cmdc-pak，从而直接复用现有账号池。
+func ResolveDir() (string, error) {
+	if override := os.Getenv("CMDC_PAK_CONFIG_DIR"); override != "" {
+		return override, nil
+	}
+	base, err := os.UserConfigDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(base, "cmdc-pak"), nil
+}
+
+// Load 从配置目录加载网关配置；若文件不存在则返回默认配置。
+func Load(dir string) (Config, error) {
+	cfg := Default()
+	path := filepath.Join(dir, configFileName)
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return cfg, nil
+		}
+		return cfg, err
+	}
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		return Default(), err
+	}
+	cfg.Normalize()
+	return cfg, nil
+}
+
+// Save 使用临时文件+重命名方式原子写入网关配置，不触碰同目录下的其他程序配置。
+func Save(dir string, cfg Config) error {
+	cfg.Normalize()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	raw, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return err
+	}
+	target := filepath.Join(dir, configFileName)
+	tmp, err := os.CreateTemp(dir, configFileName+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err := tmp.Write(append(raw, '\n')); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, target); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
