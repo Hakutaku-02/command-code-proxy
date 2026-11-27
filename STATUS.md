@@ -2,8 +2,8 @@
 
 ## 一、架构健康度
 
-- **模块总数**：7 个（`main` 入口 + 6 个内部包：`internal/config`、`internal/accounts`、`internal/models`、`internal/cc`、`internal/proxy`、`internal/app`）
-- **依赖关系**：单向无环（`app` -> `config` / `accounts` / `models` / `cc` / `proxy`；`proxy` -> `accounts` / `cc` / `config` / `models`；底层包互不反向依赖）
+- **模块总数**：8 个（`main` 入口 + 7 个内部包：`internal/config`、`internal/accounts`、`internal/models`、`internal/cc`、`internal/stats`、`internal/proxy`、`internal/app`）
+- **依赖关系**：单向无环（`app` -> `config` / `accounts` / `models` / `cc` / `stats` / `proxy`；`proxy` -> `accounts` / `cc` / `config` / `models` / `stats`；底层包互不反向依赖）
 - **违规跨模块调用**：0 处
 
 ## 二、本次变更影响范围
@@ -19,6 +19,8 @@
   8. 修复 OpenAI 响应 `usage` 缺失 `prompt_tokens_details.cached_tokens` 导致客户端缓存命中率始终显示 0% 的问题，并在 `LogEntry` 与界面日志行中补全 `cache_read_tokens` 记录。
   9. 调整 `.gitignore`（移除 `STATUS.md` 忽略规则、忽略 `.idea/`），将 `STATUS.md` 正式纳入 Git 版本管理。
   10. 新增 `build/{portable,setup}/.gitkeep` 与统一构建脚本 `build.ps1`，并在 `.gitignore` 补充忽略 `build/*/logs/`，使所有 worktree 统一按 `build\setup\` 与 `build\portable\` 存放产物而不污染代码根目录。
+  11. 新增 `internal/stats`（JSONL 持久化 `usage_events.jsonl` 与多维度聚合）与「数据统计」标签页（Token 趋势柱状图、模型排行、健康度环形图与按项目工作目录统计，不区分账号）。
+  12. 将 `HardcodedCoreModels()` 调整为仅内置三款核心模型（`DeepSeek V4.1 Flash 1017` -> `deepseek/deepseek-v4.1-flash`、`MiMo V2.6 Flash` -> `xiaomi/mimo-v2.6-flash`、`Muse Spark 1.3 Contributor` -> `meta/muse-spark-1.3-contributor`），彻底移除模型别名与旧版全量预置列表；新增独立官网 Go 模型缓存（`models_cache.json`）与「添加放行模型」多选浮窗（空缓存显示「暂无模型」、支持浮窗内更新缓存、搜索与合并「全选未添加 / 取消全选」切换，新加入模型默认不放行），启动加载旧配置时自动清理旧 `remote-go` 残留并置顶核心三款；「模型配置」移除「全部放行」「仅放行核心三款」、来源标签与单行删除按钮，条目仅展示名称、ID 及「复制 ID」按钮，左侧提供多选框配合筛选行合并「全选 / 取消全选」、智能「批量放行 / 批量禁用」与「批量删除」（操作后清空勾选），右侧仅保留无边框的「已放行 / 未放行 + 开关」。
 - **涉及的文件**：
   - `main.go`
   - `build.ps1`、`build/{portable,setup}/.gitkeep`
@@ -26,8 +28,9 @@
   - `internal/accounts/{store.go,exec_windows.go,exec_other.go,store_test.go}`
   - `internal/models/{catalog.go,catalog_test.go}`
   - `internal/cc/{client.go,oauth.go,oauth_test.go}`
+  - `internal/stats/{store.go,aggregate.go,store_test.go}`
   - `internal/proxy/{translate.go,logger.go,logger_test.go,server.go,server_test.go}`
-  - `internal/app/gui.go`
+  - `internal/app/{gui.go,model_picker.go,stats_view.go,stats_view_test.go}`
   - `go.mod`、`go.sum`、`.gitignore`、`STATUS.md`
 - **接口契约变化**：无接口契约变更；对外仍只提供 `GET /v1/models` 与 `POST /v1/chat/completions`（非白名单模型返回 `400 model_not_allowed`，单次请求体上限 `128 MiB`，超限返回 `413 request_too_large`，工具调用流结束固定返回 `"finish_reason":"tool_calls"`）。
 
@@ -39,5 +42,5 @@
 
 ## 四、下次最该做的事
 
-1. 若尚未验证最新修复版便携产物，重新编译后在 MiniMax Code 中用多轮长对话复测「缓存命中率」与磁盘日志 `cache_read_tokens` 字段。
-2. `visualize` / `ai_data_visualization` 工作树后续合并回 `main` 或再次同步 `main` 时，顺带带入本次 `.gitignore` 与 `STATUS.md` 的提交；如不再需要单独的 `ai_data_visualization` 分支和工作树，合入后按需清理。
+1. 启动新构建的 `build\portable\cmdc-proxy.exe`（或 `build\setup\cmdc-proxy.exe`），在桌面窗口手检「数据统计」与「模型配置」的视觉布局、模型 ID 一键复制以及「拉取模型列表」多选浮窗（更新缓存、搜索筛选、默认不放行加入）。
+2. 如需同步更新本地 `visualize` 分支并合入主分支，可按逻辑整理提交后执行合并。
