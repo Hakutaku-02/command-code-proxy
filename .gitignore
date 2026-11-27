@@ -3,9 +3,8 @@
 .idea/
 
 
-# 构建产物、日志、状态面板与临时文件
+# 构建产物、日志与临时文件
 *.exe
 *.exe~
 *.log
 scratch/
-STATUS.md
