@@ -42,25 +42,27 @@ type GatewayApp struct {
 	quitting bool
 
 	// 以下字段由后台任务更新、主线程视图读取，通过 mu 保证并发安全。
-	mu           sync.RWMutex
-	cfg          config.Config
-	quotas       map[string]cc.QuotaInfo
-	quotaLoading map[string]bool
-	modelSyncing bool
-	oauthSess    *cc.OAuthSession
-	oauthBusy    bool
-	notice       string
-	noticeErr    bool
+	mu                   sync.RWMutex
+	cfg                  config.Config
+	quotas               map[string]cc.QuotaInfo
+	quotaLoading         map[string]bool
+	modelCacheRefreshing bool
+	pickerCache          models.CatalogCache
+	pickerErr            string
+	oauthSess            *cc.OAuthSession
+	oauthBusy            bool
+	notice               string
+	noticeErr            bool
 
 	// 以下 UI 输入控件状态仅在主线程 view() 内读写。
 	tab               int
 	portInput         string
 	hostInput         string
 	modelFilter       string
-	showManualModel   bool
-	manualModelID     string
-	manualModelName   string
-	manualModelAlias  string
+	modelSelected     map[string]bool
+	showModelPicker   bool
+	pickerFilter      string
+	pickerSelected    map[string]bool
 	showManualAccount bool
 	manualName        string
 	manualAPIKey      string
@@ -73,6 +75,9 @@ type GatewayApp struct {
 	cachedStatsVer    uint64
 	cachedStatsKey    string
 	cachedSummary     stats.Summary
+
+	// 测试可注入的剪贴板写入钩子；为空时使用系统原生剪贴板。
+	clipboardWriter func(string)
 }
 
 // Run 初始化配置、账号存储、模型目录与本地代理并启动 mygo 主事件循环。
@@ -223,8 +228,6 @@ func (a *GatewayApp) ready() {
 	if active, err := a.store.Active(); err == nil {
 		a.refreshQuotaAsync(active)
 	}
-	// 启动时静默尝试同步一次官网 Go 模型列表（离线或测试环境失败时保持现状不打扰）。
-	a.syncModelsAsync(true)
 	a.syncTrayLabel()
 }
 
@@ -277,9 +280,17 @@ func (a *GatewayApp) baseURL() string {
 	return fmt.Sprintf("http://%s:%d/v1", host, cfg.Port)
 }
 
+func (a *GatewayApp) writeClipboard(text string) {
+	if a.clipboardWriter != nil {
+		a.clipboardWriter(text)
+		return
+	}
+	mygo.Clipboard.WriteText(text)
+}
+
 func (a *GatewayApp) copyBaseURL() {
 	u := a.baseURL()
-	mygo.Clipboard.WriteText(u)
+	a.writeClipboard(u)
 	a.setNotice("已复制接口地址: "+u, false)
 }
 
@@ -370,39 +381,6 @@ func (a *GatewayApp) saveConfigField() {
 		return
 	}
 	a.srv.UpdateConfig(cfg)
-}
-
-func (a *GatewayApp) syncModelsAsync(silent bool) {
-	a.mu.Lock()
-	if a.modelSyncing {
-		a.mu.Unlock()
-		return
-	}
-	a.modelSyncing = true
-	a.mu.Unlock()
-	if a.win != nil {
-		a.win.Invalidate()
-	}
-
-	go func() {
-		n, err := a.catalog.SyncRemote(context.Background())
-		a.mu.Lock()
-		a.modelSyncing = false
-		a.mu.Unlock()
-		if err != nil {
-			if !silent {
-				a.setNotice("同步官网模型列表失败: "+err.Error(), true)
-			} else if a.win != nil {
-				a.win.Invalidate()
-			}
-			return
-		}
-		if !silent {
-			a.setNotice(fmt.Sprintf("已从官网同步 %d 款 Go 模型并更新双配置文件", n), false)
-		} else if a.win != nil {
-			a.win.Invalidate()
-		}
-	}()
 }
 
 func (a *GatewayApp) startOAuth() {
@@ -659,18 +637,10 @@ func (a *GatewayApp) viewModelsTab(c *ui.Context, t *ui.Theme) {
 	hasPrev := a.catalog.HasPrevious()
 	enabledCnt, totalCnt := a.catalog.AllowedCount()
 
-	a.mu.RLock()
-	syncing := a.modelSyncing
-	a.mu.RUnlock()
-
 	ui.Column(c).Grow(1).Gap(10).Children(func() {
 		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-			syncLabel := "从官网同步 Go 模型"
-			if syncing {
-				syncLabel = "正在同步..."
-			}
-			if ui.PrimaryButton(c, syncLabel).Disabled(syncing).Clicked() {
-				a.syncModelsAsync(false)
+			if ui.PrimaryButton(c, "拉取模型列表").Clicked() {
+				a.openModelPicker()
 			}
 			if ui.Button(c, "回退到上次配置").Disabled(!hasPrev).Clicked() {
 				if err := a.catalog.RestorePrevious(); err != nil {
@@ -678,24 +648,6 @@ func (a *GatewayApp) viewModelsTab(c *ui.Context, t *ui.Theme) {
 				} else {
 					a.setNotice("已恢复为上一次保存的模型配置", false)
 				}
-			}
-			if ui.Button(c, "全部放行").Clicked() {
-				if err := a.catalog.SetAllEnabled(false); err != nil {
-					a.setNotice("更新失败: "+err.Error(), true)
-				} else {
-					a.setNotice("已放行列表内全部模型", false)
-				}
-			}
-			if ui.Button(c, "仅放行核心三款").Clicked() {
-				if err := a.catalog.SetAllEnabled(true); err != nil {
-					a.setNotice("更新失败: "+err.Error(), true)
-				} else {
-					a.setNotice("已切换为仅放行核心三款模型", false)
-				}
-			}
-			ui.Spacer(c)
-			if ui.Button(c, "+ 手动添加模型").Clicked() {
-				a.showManualModel = !a.showManualModel
 			}
 		})
 
@@ -707,36 +659,6 @@ func (a *GatewayApp) viewModelsTab(c *ui.Context, t *ui.Theme) {
 			models.CurrentFileName, models.PreviousFileName, prevStatus, enabledCnt, totalCnt).
 			FontSize(12).TextColor(t.TextMuted)
 
-		if a.showManualModel {
-			ui.Row(c).Padding(10).Gap(8).Border(1, t.Border).Radius(8).AlignItems(ui.Center).Children(func() {
-				ui.TextInput(c.Key("mm-id"), &a.manualModelID).Width(220).Placeholder("模型 ID（如 deepseek/deepseek-v4-pro）")
-				ui.TextInput(c.Key("mm-name"), &a.manualModelName).Width(160).Placeholder("显示名（可选）")
-				ui.TextInput(c.Key("mm-alias"), &a.manualModelAlias).Grow(1).Placeholder("短名别名（逗号分隔，可选）")
-				if ui.PrimaryButton(c, "添加并放行").Disabled(strings.TrimSpace(a.manualModelID) == "").Clicked() {
-					var aliases []string
-					for _, part := range strings.Split(a.manualModelAlias, ",") {
-						if s := strings.TrimSpace(part); s != "" {
-							aliases = append(aliases, s)
-						}
-					}
-					if err := a.catalog.AddManual(a.manualModelID, a.manualModelName, aliases); err != nil {
-						a.setNotice("添加模型失败: "+err.Error(), true)
-					} else {
-						addedID := strings.TrimSpace(a.manualModelID)
-						a.manualModelID = ""
-						a.manualModelName = ""
-						a.manualModelAlias = ""
-						a.showManualModel = false
-						a.setNotice("已添加并放行模型: "+addedID, false)
-					}
-				}
-			})
-		}
-
-		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-			ui.TextInput(c.Key("model-filter"), &a.modelFilter).Grow(1).Placeholder("按模型 ID、名称或别名筛选...")
-		})
-
 		q := strings.ToLower(strings.TrimSpace(a.modelFilter))
 		filtered := make([]models.ModelEntry, 0, len(cfg.Models))
 		for _, item := range cfg.Models {
@@ -744,6 +666,97 @@ func (a *GatewayApp) viewModelsTab(c *ui.Context, t *ui.Theme) {
 				filtered = append(filtered, item)
 			}
 		}
+
+		// 统计当前仍存在且被勾选的模型 ID（用于全选切换、批量放行/禁用与批量删除）。
+		existingIDs := make(map[string]bool, len(cfg.Models))
+		for _, item := range cfg.Models {
+			existingIDs[item.ID] = true
+		}
+		for id := range a.modelSelected {
+			if !existingIDs[id] {
+				delete(a.modelSelected, id)
+			}
+		}
+
+		var selectedIDs []string
+		allSelectedEnabled := true
+		for _, item := range cfg.Models {
+			if a.modelSelected[item.ID] {
+				selectedIDs = append(selectedIDs, item.ID)
+				if !item.Enabled {
+					allSelectedEnabled = false
+				}
+			}
+		}
+
+		allFilteredSelected := len(filtered) > 0
+		for _, item := range filtered {
+			if !a.modelSelected[item.ID] {
+				allFilteredSelected = false
+				break
+			}
+		}
+
+		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+			ui.TextInput(c.Key("model-filter"), &a.modelFilter).Grow(1).Placeholder("按模型名称或 ID 筛选...")
+
+			selToggleLabel := "全选"
+			if allFilteredSelected {
+				selToggleLabel = "取消全选"
+			}
+			if neutralActionButton(c, t, "model-sel-toggle", selToggleLabel, len(filtered) == 0).Clicked() {
+				if allFilteredSelected {
+					for _, item := range filtered {
+						delete(a.modelSelected, item.ID)
+					}
+				} else {
+					if a.modelSelected == nil {
+						a.modelSelected = make(map[string]bool)
+					}
+					for _, item := range filtered {
+						a.modelSelected[item.ID] = true
+					}
+				}
+			}
+
+			allowLabel := "批量放行"
+			nextEnabled := true
+			if len(selectedIDs) > 0 {
+				if allSelectedEnabled {
+					allowLabel = fmt.Sprintf("批量禁用 (%d)", len(selectedIDs))
+					nextEnabled = false
+				} else {
+					allowLabel = fmt.Sprintf("批量放行 (%d)", len(selectedIDs))
+				}
+			}
+			if accentActionButton(c, t, "model-batch-allow", allowLabel, len(selectedIDs) == 0).Clicked() {
+				updated, err := a.catalog.SetManyEnabled(selectedIDs, nextEnabled)
+				if err != nil {
+					a.setNotice("批量更新放行状态失败: "+err.Error(), true)
+				} else {
+					a.modelSelected = make(map[string]bool)
+					if nextEnabled {
+						a.setNotice(fmt.Sprintf("已批量放行 %d 款模型", updated), false)
+					} else {
+						a.setNotice(fmt.Sprintf("已批量禁用 %d 款模型", updated), false)
+					}
+				}
+			}
+
+			batchLabel := "批量删除"
+			if len(selectedIDs) > 0 {
+				batchLabel = fmt.Sprintf("批量删除 (%d)", len(selectedIDs))
+			}
+			if dangerActionButton(c, t, "model-batch-del", batchLabel, len(selectedIDs) == 0).Clicked() {
+				removed, err := a.catalog.RemoveMany(selectedIDs)
+				if err != nil {
+					a.setNotice("批量删除失败: "+err.Error(), true)
+				} else {
+					a.modelSelected = make(map[string]bool)
+					a.setNotice(fmt.Sprintf("已批量移除 %d 款模型", removed), false)
+				}
+			}
+		})
 
 		ui.Scroll(c.Key("model-scroll")).Grow(1).Children(func() {
 			ui.Column(c).Gap(6).Children(func() {
@@ -754,28 +767,35 @@ func (a *GatewayApp) viewModelsTab(c *ui.Context, t *ui.Theme) {
 						borderCol = t.Accent
 					}
 					ui.Row(c.Key("mrow-"+item.ID)).Padding(10).Gap(10).Border(1, borderCol).Radius(8).AlignItems(ui.Center).Children(func() {
-						enabled := item.Enabled
-						if ui.Switch(c.Key("msw-"+item.ID), &enabled).Changed() {
-							if err := a.catalog.SetEnabled(item.ID, enabled); err != nil {
-								a.setNotice("保存放行状态失败: "+err.Error(), true)
+						checked := a.modelSelected[item.ID]
+						if ui.Checkbox(c.Key("msel-"+item.ID), &checked, "").Changed() {
+							if a.modelSelected == nil {
+								a.modelSelected = make(map[string]bool)
+							}
+							if checked {
+								a.modelSelected[item.ID] = true
+							} else {
+								delete(a.modelSelected, item.ID)
 							}
 						}
-						ui.Column(c).Grow(1).Gap(2).Children(func() {
-							ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-								ui.Text(c, item.ID).FontSize(13).Bold()
-								ui.Badge(c, sourceLabel(item.Source)).TextColor(sourceColor(t, item.Source))
-							})
-							meta := item.Name
-							if len(item.Aliases) > 0 {
-								meta += " · 别名: " + strings.Join(item.Aliases, ", ")
+						ui.Column(c).Grow(1).Gap(4).Children(func() {
+							displayName := item.Name
+							if displayName == "" {
+								displayName = item.ID
 							}
-							ui.Text(c, meta).FontSize(11).TextColor(t.TextMuted)
+							ui.Text(c, displayName).FontSize(13).Bold()
+							ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+								ui.Text(c, item.ID).FontSize(11).TextColor(t.TextMuted)
+								if ui.Button(c.Key("mcopy-"+item.ID), "复制 ID").Padding(2, 8).FontSize(11).Clicked() {
+									a.writeClipboard(item.ID)
+									a.setNotice("已复制模型 ID: "+item.ID, false)
+								}
+							})
 						})
-						if ui.Button(c.Key("mdel-"+item.ID), "删除").Clicked() {
-							if err := a.catalog.Remove(item.ID); err != nil {
-								a.setNotice("删除失败: "+err.Error(), true)
-							} else {
-								a.setNotice("已移除模型: "+item.ID, false)
+						enabled := item.Enabled
+						if allowSwitchControl(c, t, "msw-"+item.ID, &enabled) {
+							if err := a.catalog.SetEnabled(item.ID, enabled); err != nil {
+								a.setNotice("保存放行状态失败: "+err.Error(), true)
 							}
 						}
 					})
@@ -783,40 +803,80 @@ func (a *GatewayApp) viewModelsTab(c *ui.Context, t *ui.Theme) {
 			})
 		})
 	})
+
+	a.viewModelPickerModal(c, t, cfg.Models)
 }
 
 func modelMatchesFilter(m models.ModelEntry, q string) bool {
-	if strings.Contains(strings.ToLower(m.ID), q) || strings.Contains(strings.ToLower(m.Name), q) {
-		return true
-	}
-	for _, a := range m.Aliases {
-		if strings.Contains(strings.ToLower(a), q) {
-			return true
-		}
-	}
-	return false
+	return strings.Contains(strings.ToLower(m.ID), q) || strings.Contains(strings.ToLower(m.Name), q)
 }
 
-func sourceLabel(src string) string {
-	switch src {
-	case models.SourceHardcoded:
-		return "核心内置"
-	case models.SourceManual:
-		return "手动添加"
-	default:
-		return "官网 Go"
+func allowSwitchControl(c *ui.Context, t *ui.Theme, key string, enabled *bool) bool {
+	label := "未放行"
+	labelCol := t.TextMuted
+	if *enabled {
+		label = "已放行"
+		labelCol = t.Accent
 	}
+	var changed bool
+	ui.Row(c.Key(key+"-wrap")).
+		Height(28).
+		Gap(6).
+		AlignItems(ui.Center).
+		Children(func() {
+			ui.Text(c, label).FontSize(12).TextColor(labelCol)
+			if ui.Switch(c.Key(key), enabled).Changed() {
+				changed = true
+			}
+		})
+	return changed
 }
 
-func sourceColor(t *ui.Theme, src string) ui.Color {
-	switch src {
-	case models.SourceHardcoded:
-		return t.Success
-	case models.SourceManual:
-		return t.Warning
-	default:
-		return t.TextMuted
+func neutralActionButton(c *ui.Context, t *ui.Theme, key, label string, disabled bool) ui.Element {
+	return styledActionButton(c, t, key, label, disabled,
+		t.Surface, t.SurfaceHover, t.SurfacePressed, t.Border, t.Text)
+}
+
+func accentActionButton(c *ui.Context, t *ui.Theme, key, label string, disabled bool) ui.Element {
+	return styledActionButton(c, t, key, label, disabled,
+		t.Accent.Mix(t.Background, 0.90),
+		t.Accent.Mix(t.Background, 0.82),
+		t.Accent.Mix(t.Background, 0.72),
+		t.Accent.Mix(t.Background, 0.45),
+		t.Accent)
+}
+
+func dangerActionButton(c *ui.Context, t *ui.Theme, key, label string, disabled bool) ui.Element {
+	return styledActionButton(c, t, key, label, disabled,
+		t.Danger.Mix(t.Background, 0.90),
+		t.Danger.Mix(t.Background, 0.82),
+		t.Danger.Mix(t.Background, 0.72),
+		t.Danger.Mix(t.Background, 0.55),
+		t.Danger)
+}
+
+func styledActionButton(c *ui.Context, t *ui.Theme, key, label string, disabled bool, baseBg, hoverBg, pressedBg, borderCol, fgCol ui.Color) ui.Element {
+	b := ui.ButtonBase(c.Key(key)).
+		Height(28).
+		Padding(0, 10).
+		Radius(t.Radius).
+		AlignItems(ui.Center).
+		Justify(ui.Center).
+		Cursor(ui.CursorPointer).
+		Disabled(disabled)
+	bg, border, fg := baseBg, borderCol, fgCol
+	if disabled {
+		bg = t.Surface
+		border = t.Border
+		fg = t.TextMuted
+	} else if b.Pressed() {
+		bg = pressedBg
+	} else if b.Hovered() {
+		bg = hoverBg
 	}
+	return b.Background(bg).Border(1, border).Children(func() {
+		ui.Text(c, label).FontSize(12).TextColor(fg)
+	})
 }
 
 func metricCard(c *ui.Context, t *ui.Theme, title, value string) {
