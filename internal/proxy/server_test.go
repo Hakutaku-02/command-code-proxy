@@ -196,3 +196,132 @@ func TestChatCompletionsAllowedAndModelMapping(t *testing.T) {
 		t.Fatalf("unexpected stats: %+v", stats)
 	}
 }
+
+func TestWorkingDirExtractionAndToolCallFinishReason(t *testing.T) {
+	var lastPayload map[string]any
+	var lastSlug string
+	var lastCliEnv string
+	streamToolUpstream := false
+
+	_, _, gw, cleanup := setupTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/alpha/generate" {
+			http.NotFound(w, r)
+			return
+		}
+		lastSlug = r.Header.Get("x-project-slug")
+		lastCliEnv = r.Header.Get("x-cli-environment")
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		lastPayload = body
+
+		if streamToolUpstream {
+			_, _ = io.WriteString(w,
+				"{\"type\":\"reasoning-start\",\"id\":\"r1\"}\n"+
+					"{\"type\":\"reasoning-delta\",\"text\":\"thinking\"}\n"+
+					"{\"type\":\"reasoning-end\",\"id\":\"r1\"}\n"+
+					"{\"type\":\"tool-input-start\",\"id\":\"call_1\",\"toolName\":\"run_code\"}\n"+
+					"{\"type\":\"tool-input-delta\",\"id\":\"call_1\",\"delta\":\"{\\\"code\\\":\"}\n"+
+					"{\"type\":\"tool-input-delta\",\"id\":\"call_1\",\"delta\":\"\\\"1\\\"}\"}\n"+
+					"{\"type\":\"tool-input-end\",\"id\":\"call_1\"}\n"+
+					"{\"type\":\"tool-call\",\"toolCallId\":\"call_1\",\"toolName\":\"run_code\",\"input\":{\"code\":\"1\"}}\n"+
+					"{\"type\":\"provider-metadata\",\"providerMetadata\":{}}\n"+
+					"{\"type\":\"finish\",\"finishReason\":\"tool-calls\",\"totalUsage\":{\"inputTokens\":20,\"outputTokens\":10}}\n")
+			return
+		}
+		_, _ = io.WriteString(w,
+			"{\"type\":\"text-delta\",\"text\":\"ok\"}\n"+
+				"{\"type\":\"finish\",\"finishReason\":\"stop\",\"totalUsage\":{\"inputTokens\":10,\"outputTokens\":2}}\n")
+	})
+	defer cleanup()
+
+	// 1. 未传 x-cwd 且消息无目录信息时，固定回退为 "."（不暴露网关目录），slug 回退 workspace
+	resp, err := http.Post(gw.URL+"/v1/chat/completions", "application/json",
+		strings.NewReader(`{"model":"deepseek/deepseek-v4.1-flash","messages":[{"role":"user","content":"hi"}]}`))
+	if err != nil {
+		t.Fatalf("POST default cwd: %v", err)
+	}
+	resp.Body.Close()
+	cfgMap, _ := lastPayload["config"].(map[string]any)
+	if cfgMap["workingDir"] != "." {
+		t.Fatalf("expected workingDir='.', got %#v", cfgMap["workingDir"])
+	}
+	if lastSlug != "workspace" {
+		t.Fatalf("expected x-project-slug='workspace', got %q", lastSlug)
+	}
+	if lastCliEnv != "production" {
+		t.Fatalf("expected x-cli-environment='production', got %q", lastCliEnv)
+	}
+
+	// 2. MiniMax Code 风格 system 消息携带 "- Primary working directory: D:\Minimax Code"
+	mmReq := `{"model":"deepseek/deepseek-v4.1-flash","messages":[{"role":"system","content":"# Environment\n- Primary working directory: D:\\Minimax Code\n- Platform: win32"},{"role":"user","content":"cwd?"}]}`
+	resp, err = http.Post(gw.URL+"/v1/chat/completions", "application/json", strings.NewReader(mmReq))
+	if err != nil {
+		t.Fatalf("POST minimax style: %v", err)
+	}
+	resp.Body.Close()
+	cfgMap, _ = lastPayload["config"].(map[string]any)
+	if cfgMap["workingDir"] != `D:\Minimax Code` {
+		t.Fatalf("expected workingDir='D:\\Minimax Code', got %#v", cfgMap["workingDir"])
+	}
+	if lastSlug != "Minimax Code" {
+		t.Fatalf("expected x-project-slug='Minimax Code', got %q", lastSlug)
+	}
+
+	// 3. DeepseekHarness 风格 user 上下文携带 `Current working directory: "D:\\CodeProject\\demo-app".`
+	dshReq := `{"model":"deepseek/deepseek-v4.1-flash","messages":[{"role":"user","content":"Current runtime context.\n\nCurrent working directory: \"D:\\\\CodeProject\\\\demo-app\".\n\n问目录"}]}`
+	resp, err = http.Post(gw.URL+"/v1/chat/completions", "application/json", strings.NewReader(dshReq))
+	if err != nil {
+		t.Fatalf("POST dsh style: %v", err)
+	}
+	resp.Body.Close()
+	cfgMap, _ = lastPayload["config"].(map[string]any)
+	if cfgMap["workingDir"] != `D:\CodeProject\demo-app` {
+		t.Fatalf("expected workingDir='D:\\CodeProject\\demo-app', got %#v", cfgMap["workingDir"])
+	}
+	if lastSlug != "demo-app" {
+		t.Fatalf("expected x-project-slug='demo-app', got %q", lastSlug)
+	}
+
+	// 4. 流式与非流式 tool-calls 规范化为 OpenAI 标准下划线 "tool_calls"
+	streamToolUpstream = true
+	sResp, err := http.Post(gw.URL+"/v1/chat/completions", "application/json",
+		strings.NewReader(`{"model":"deepseek/deepseek-v4.1-flash","stream":true,"messages":[{"role":"user","content":"run tool"}]}`))
+	if err != nil {
+		t.Fatalf("POST stream tool-calls: %v", err)
+	}
+	rawSSE, _ := io.ReadAll(sResp.Body)
+	sResp.Body.Close()
+	if !strings.Contains(string(rawSSE), `"finish_reason":"tool_calls"`) {
+		t.Fatalf("expected normalized stream finish_reason tool_calls, got:\n%s", rawSSE)
+	}
+	if strings.Contains(string(rawSSE), `"finish_reason":"tool-calls"`) {
+		t.Fatalf("unexpected hyphen finish_reason tool-calls in SSE:\n%s", rawSSE)
+	}
+	if strings.Contains(string(rawSSE), `"content":"{\"code\":"`) || strings.Contains(string(rawSSE), `"content":"\"1\"}"`) {
+		t.Fatalf("tool-input-delta leaked into SSE content:\n%s", rawSSE)
+	}
+	if !strings.Contains(string(rawSSE), `"tool_calls":[`) {
+		t.Fatalf("expected tool_calls delta in SSE:\n%s", rawSSE)
+	}
+
+	bResp, err := http.Post(gw.URL+"/v1/chat/completions", "application/json",
+		strings.NewReader(`{"model":"deepseek/deepseek-v4.1-flash","stream":false,"messages":[{"role":"user","content":"run tool"}]}`))
+	if err != nil {
+		t.Fatalf("POST buffered tool-calls: %v", err)
+	}
+	var bOut map[string]any
+	_ = json.NewDecoder(bResp.Body).Decode(&bOut)
+	bResp.Body.Close()
+	choices, _ := bOut["choices"].([]any)
+	if len(choices) == 0 {
+		t.Fatalf("expected choices in buffered response: %+v", bOut)
+	}
+	ch0, _ := choices[0].(map[string]any)
+	if ch0["finish_reason"] != "tool_calls" {
+		t.Fatalf("expected buffered finish_reason='tool_calls', got %#v", ch0["finish_reason"])
+	}
+	msg0, _ := ch0["message"].(map[string]any)
+	if content, _ := msg0["content"].(string); content != "" {
+		t.Fatalf("expected empty buffered message.content on pure tool-call turn, got %q", content)
+	}
+}
