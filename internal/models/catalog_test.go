@@ -9,14 +9,13 @@ import (
 	"testing"
 )
 
-func TestHardcodedAndAllowedResolution(t *testing.T) {
+func TestHardcodedOnlyAndStrictIDResolution(t *testing.T) {
 	dir := t.TempDir()
 	mgr, err := NewManager(dir, nil, "")
 	if err != nil {
 		t.Fatalf("NewManager failed: %v", err)
 	}
 
-	// 验证磁盘自动写入 models_current.json。
 	if _, err := os.Stat(mgr.CurrentPath()); err != nil {
 		t.Fatalf("expected %s to exist: %v", CurrentFileName, err)
 	}
@@ -24,65 +23,117 @@ func TestHardcodedAndAllowedResolution(t *testing.T) {
 		t.Fatal("fresh init should not have previous config yet")
 	}
 
-	cases := []struct {
-		input string
-		want  string
-	}{
-		{"deepseek-v4.1-flash", "deepseek/deepseek-v4.1-flash"},
-		{"deepseek/deepseek-v4.1-flash", "deepseek/deepseek-v4.1-flash"},
-		{"mimo-v2.6", "xiaomi/mimo-v2.6-pro"},
-		{"mimo-v2.6-pro", "xiaomi/mimo-v2.6-pro"},
-		{"mimo-v2.6-flash", "xiaomi/mimo-v2.6-flash"},
-		{"muse-spark-1.3-contributor", "meta/muse-spark-1.3-contributor"},
-		{"Qwen3.8-Flash", "Qwen/Qwen3.8-Flash"},
+	snap := mgr.Snapshot()
+	if len(snap.Models) != 3 {
+		t.Fatalf("expected strictly 3 hardcoded models on fresh init, got %d", len(snap.Models))
 	}
-	for _, tc := range cases {
-		got, ok := mgr.ResolveAllowed(tc.input)
-		if !ok || got != tc.want {
-			t.Fatalf("ResolveAllowed(%q) = (%q, %v), want (%q, true)", tc.input, got, ok, tc.want)
+
+	// 仅精确官方 ID 匹配（区分与不区分大小写），短名/别名必须拒绝。
+	for _, id := range []string{
+		"deepseek/deepseek-v4.1-flash",
+		"xiaomi/mimo-v2.6-flash",
+		"meta/muse-spark-1.3-contributor",
+		"DEEPSEEK/DEEPSEEK-V4.1-FLASH",
+	} {
+		if got, ok := mgr.ResolveAllowed(id); !ok || got == "" {
+			t.Fatalf("ResolveAllowed(%q) expected allowed, got (%q, %v)", id, got, ok)
 		}
 	}
-	if got, ok := mgr.ResolveAllowed("non-existent-model"); ok {
-		t.Fatalf("unexpected allow for unknown model: %q", got)
+	for _, rejected := range []string{
+		"deepseek-v4.1-flash",
+		"deepseek-v4.1-flash-1017",
+		"mimo-v2.6-flash",
+		"muse-spark-1.3-contributor",
+		"xiaomi/mimo-v2.6-pro",
+		"non-existent-model",
+	} {
+		if got, ok := mgr.ResolveAllowed(rejected); ok {
+			t.Fatalf("expected %q rejected without aliases, got allowed (%q)", rejected, got)
+		}
 	}
 }
 
-func TestSyncRemoteDualConfigAndRestore(t *testing.T) {
+func TestLoadCleansLegacyRemoteModelsAndUpgradesCore(t *testing.T) {
+	dir := t.TempDir()
+	// 模拟老版本（无 schema_version）遗留的 60+ 款同步模型与别名。
+	legacy := map[string]any{
+		"models": []map[string]any{
+			{
+				"id":      "xiaomi/mimo-v2.6-pro",
+				"name":    "MiMo V2.6 Pro",
+				"aliases": []string{"mimo-v2.6"},
+				"source":  SourceHardcoded,
+				"enabled": true,
+			},
+			{
+				"id":      "deepseek/deepseek-v4.1-flash",
+				"name":    "DeepSeek V4.1 Flash (latest)",
+				"aliases": []string{"deepseek-v4.1-flash"},
+				"source":  SourceHardcoded,
+				"enabled": false,
+			},
+			{
+				"id":      "Qwen/Qwen3.8-Flash",
+				"name":    "Qwen 3.8 Flash",
+				"source":  SourceRemoteGo,
+				"enabled": true,
+			},
+		},
+	}
+	raw, _ := json.MarshalIndent(legacy, "", "  ")
+	if err := os.WriteFile(dir+"/"+CurrentFileName, raw, 0o600); err != nil {
+		t.Fatalf("seed legacy config: %v", err)
+	}
+
+	mgr, err := NewManager(dir, nil, "")
+	if err != nil {
+		t.Fatalf("NewManager reload: %v", err)
+	}
+	snap := mgr.Snapshot()
+	if snap.SchemaVersion != CurrentSchemaVersion {
+		t.Fatalf("expected schema_version=%d, got %d", CurrentSchemaVersion, snap.SchemaVersion)
+	}
+	if len(snap.Models) != 3 {
+		t.Fatalf("expected legacy non-core models cleaned leaving 3 core models, got %d: %+v", len(snap.Models), snap.Models)
+	}
+	if snap.Models[0].ID != "deepseek/deepseek-v4.1-flash" || snap.Models[0].Name != "DeepSeek V4.1 Flash 1017" || snap.Models[0].Enabled {
+		t.Fatalf("unexpected upgraded first core model (must preserve disabled toggle): %+v", snap.Models[0])
+	}
+	if _, ok := mgr.ResolveAllowed("Qwen/Qwen3.8-Flash"); ok {
+		t.Fatal("legacy remote-go model should be removed on migration")
+	}
+}
+
+func TestCacheRefreshMultiSelectAddAndRestore(t *testing.T) {
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/provider/v1/models" {
 			http.NotFound(w, r)
 			return
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"schemaVersion":       1,
-			"catalogVersion":      "remote-v2",
-			"refreshAfterSeconds": 300,
+			"catalogVersion": "remote-v2",
 			"data": []map[string]any{
 				{
 					"id":             "deepseek/deepseek-v4.1-flash",
-					"name":           "DeepSeek V4.1 Flash",
-					"aliases":        []string{"deepseek-v4.1-flash"},
+					"name":           "DeepSeek V4.1 Flash (latest)",
 					"context_length": 1000000,
 					"minimumPlan":    "individual-go",
 				},
 				{
 					"id":             "remote/go-new-model",
 					"name":           "Remote Go New",
-					"aliases":        []string{"go-new"},
 					"context_length": 512000,
 					"minimumPlan":    "individual-go",
 				},
 				{
 					"id":             "anthropic/claude-opus-5-5",
 					"name":           "Claude Opus 5.5",
-					"aliases":        []string{},
 					"context_length": 1000000,
 					"minimumPlan":    "individual-max",
 				},
 				{
 					"id":             "hidden/go-hidden",
 					"name":           "Hidden Go",
-					"aliases":        []string{},
 					"hidden":         true,
 					"context_length": 1000000,
 					"minimumPlan":    "individual-go",
@@ -98,54 +149,100 @@ func TestSyncRemoteDualConfigAndRestore(t *testing.T) {
 		t.Fatalf("NewManager: %v", err)
 	}
 
-	// 手动关闭一条后再同步，验证已有勾选状态保留且产生 models_previous.json。
-	if err := mgr.SetEnabled("meta/muse-spark-1.3-contributor", false); err != nil {
-		t.Fatalf("SetEnabled: %v", err)
-	}
-	if !mgr.HasPrevious() {
-		t.Fatal("expected models_previous.json after edit")
+	// 初始无缓存应返回空切片不报错。
+	emptyCache, err := mgr.LoadCachedCatalog()
+	if err != nil || len(emptyCache.Models) != 0 {
+		t.Fatalf("expected empty cache initially, got len=%d err=%v", len(emptyCache.Models), err)
 	}
 
-	count, err := mgr.SyncRemote(context.Background())
+	// 从官网更新缓存，写入 models_cache.json，但主列表仍只保持 3 款。
+	cache, err := mgr.RefreshCatalogCache(context.Background())
 	if err != nil {
-		t.Fatalf("SyncRemote: %v", err)
+		t.Fatalf("RefreshCatalogCache: %v", err)
 	}
-	if count != 2 {
-		t.Fatalf("expected 2 go models from remote, got %d", count)
+	if len(cache.Models) != 2 {
+		t.Fatalf("expected 2 Go models in cache, got %d: %+v", len(cache.Models), cache.Models)
 	}
-	if got, ok := mgr.ResolveAllowed("go-new"); !ok || got != "remote/go-new-model" {
-		t.Fatalf("expected remote/go-new-model allowed, got (%q, %v)", got, ok)
-	}
-	if _, ok := mgr.ResolveAllowed("anthropic/claude-opus-5-5"); ok {
-		t.Fatal("max-plan model must not be in Go allowlist")
-	}
-	if _, ok := mgr.ResolveAllowed("hidden/go-hidden"); ok {
-		t.Fatal("hidden model must not be in allowlist")
-	}
-	if _, ok := mgr.ResolveAllowed("meta/muse-spark-1.3-contributor"); ok {
-		t.Fatal("disabled model toggle should be preserved across sync")
+	if len(mgr.Snapshot().Models) != 3 {
+		t.Fatalf("refreshing cache must not alter main model list, got %d", len(mgr.Snapshot().Models))
 	}
 
-	// 验证手动增删与回退到上一次配置。
-	if err := mgr.AddManual("custom/my-model", "My Custom", []string{"my-alias"}); err != nil {
-		t.Fatalf("AddManual: %v", err)
+	reloadedCache, err := mgr.LoadCachedCatalog()
+	if err != nil || len(reloadedCache.Models) != 2 {
+		t.Fatalf("expected persisted cache with 2 models, got len=%d err=%v", len(reloadedCache.Models), err)
 	}
-	if got, ok := mgr.ResolveAllowed("my-alias"); !ok || got != "custom/my-model" {
-		t.Fatalf("manual model should resolve, got (%q, %v)", got, ok)
+
+	// 批量从缓存挑选添加，默认不放行（Enabled == false），且重复的 core 模型不重复加入。
+	added, err := mgr.AddModelsFromCache(reloadedCache.Models)
+	if err != nil {
+		t.Fatalf("AddModelsFromCache: %v", err)
 	}
-	if err := mgr.RestorePrevious(); err != nil {
+	if added != 1 {
+		t.Fatalf("expected 1 new model added (excluding existing core), got %d", added)
+	}
+	if _, ok := mgr.ResolveAllowed("remote/go-new-model"); ok {
+		t.Fatal("newly added model from cache must default to disabled (not allowed)")
+	}
+
+	// 手动启用后再验证重加载保留（SchemaVersion == 2 不会误删已选模型）。
+	if err := mgr.SetEnabled("remote/go-new-model", true); err != nil {
+		t.Fatalf("SetEnabled true: %v", err)
+	}
+	mgr2, err := NewManager(dir, ts.Client(), ts.URL)
+	if err != nil {
+		t.Fatalf("NewManager reload after picking: %v", err)
+	}
+	if got, ok := mgr2.ResolveAllowed("remote/go-new-model"); !ok || got != "remote/go-new-model" {
+		t.Fatalf("expected picked model preserved across restart, got (%q, %v)", got, ok)
+	}
+
+	// 验证修改后回退上次配置 & 删除。
+	if err := mgr2.SetEnabled("remote/go-new-model", false); err != nil {
+		t.Fatalf("SetEnabled(false): %v", err)
+	}
+	if _, ok := mgr2.ResolveAllowed("remote/go-new-model"); ok {
+		t.Fatal("SetEnabled(false) should disable remote/go-new-model")
+	}
+	if err := mgr2.RestorePrevious(); err != nil {
 		t.Fatalf("RestorePrevious: %v", err)
 	}
-	if _, ok := mgr.ResolveAllowed("my-alias"); ok {
-		t.Fatal("custom/my-model should disappear after restoring previous config")
+	if _, ok := mgr2.ResolveAllowed("remote/go-new-model"); !ok {
+		t.Fatal("RestorePrevious should restore enabled state of remote/go-new-model")
 	}
-	if err := mgr.AddManual("custom/temp", "Temp", nil); err != nil {
-		t.Fatalf("AddManual temp: %v", err)
+	if err := mgr2.Remove("remote/go-new-model"); err != nil {
+		t.Fatalf("Remove: %v", err)
 	}
-	if err := mgr.Remove("custom/temp"); err != nil {
-		t.Fatalf("Remove temp: %v", err)
+	if len(mgr2.Snapshot().Models) != 3 {
+		t.Fatalf("expected 3 models after remove, got %d", len(mgr2.Snapshot().Models))
 	}
-	if _, ok := mgr.ResolveAllowed("custom/temp"); ok {
-		t.Fatal("removed model should not resolve")
+
+	// 验证批量删除会一次轮转备份并可回退恢复。
+	n, err := mgr2.RemoveMany([]string{"xiaomi/mimo-v2.6-flash", "meta/muse-spark-1.3-contributor"})
+	if err != nil || n != 2 {
+		t.Fatalf("RemoveMany expected 2 removed, got n=%d err=%v", n, err)
+	}
+	if len(mgr2.Snapshot().Models) != 1 {
+		t.Fatalf("expected 1 model left after RemoveMany, got %d", len(mgr2.Snapshot().Models))
+	}
+	if err := mgr2.RestorePrevious(); err != nil {
+		t.Fatalf("RestorePrevious after RemoveMany: %v", err)
+	}
+	if len(mgr2.Snapshot().Models) != 3 {
+		t.Fatalf("expected 3 models restored after RemoveMany, got %d", len(mgr2.Snapshot().Models))
+	}
+
+	// 验证批量禁用/放行与一次轮转回退。
+	u, err := mgr2.SetManyEnabled([]string{"deepseek/deepseek-v4.1-flash", "xiaomi/mimo-v2.6-flash"}, false)
+	if err != nil || u != 2 {
+		t.Fatalf("SetManyEnabled false expected 2 updated, got u=%d err=%v", u, err)
+	}
+	if enabled, _ := mgr2.AllowedCount(); enabled != 1 {
+		t.Fatalf("expected 1 enabled after batch disable, got %d", enabled)
+	}
+	if u, err := mgr2.SetManyEnabled([]string{"deepseek/deepseek-v4.1-flash", "xiaomi/mimo-v2.6-flash"}, true); err != nil || u != 2 {
+		t.Fatalf("SetManyEnabled true expected 2 updated, got u=%d err=%v", u, err)
+	}
+	if enabled, _ := mgr2.AllowedCount(); enabled != 3 {
+		t.Fatalf("expected 3 enabled after batch allow, got %d", enabled)
 	}
 }

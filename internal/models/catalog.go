@@ -1,4 +1,4 @@
-// Package models 管理 Command Code 可用模型列表、官网 Go 订阅同步与双配置文件轮转。
+// Package models 管理 Command Code 可用模型配置、官网 Go 订阅缓存与双配置文件轮转。
 package models
 
 import (
@@ -10,36 +10,42 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"sync"
 	"time"
 )
 
 const (
-	CurrentFileName  = "models_current.json"
-	PreviousFileName = "models_previous.json"
-	CatalogPath      = "/provider/v1/models?view=client"
+	CurrentFileName      = "models_current.json"
+	PreviousFileName     = "models_previous.json"
+	CacheFileName        = "models_cache.json"
+	CatalogPath          = "/provider/v1/models?view=client"
+	CurrentSchemaVersion = 2
 
 	SourceHardcoded = "hardcoded"
 	SourceRemoteGo  = "remote-go"
-	SourceManual    = "manual"
 )
 
-// ModelEntry 描述一条网关模型白名单配置。
+// ModelEntry 描述一条网关模型配置。
 type ModelEntry struct {
-	ID              string   `json:"id"`
-	Name            string   `json:"name"`
-	Aliases         []string `json:"aliases,omitempty"`
-	ContextLength   int      `json:"context_length,omitempty"`
-	MaxOutputTokens int      `json:"max_output_tokens,omitempty"`
-	MinimumPlan     string   `json:"minimum_plan,omitempty"`
-	Source          string   `json:"source"`
-	Enabled         bool     `json:"enabled"`
+	ID              string `json:"id"`
+	Name            string `json:"name"`
+	ContextLength   int    `json:"context_length,omitempty"`
+	MaxOutputTokens int    `json:"max_output_tokens,omitempty"`
+	MinimumPlan     string `json:"minimum_plan,omitempty"`
+	Source          string `json:"source"`
+	Enabled         bool   `json:"enabled"`
 }
 
 // ConfigFile 对应落盘到 models_current.json 与 models_previous.json 的完整结构。
 type ConfigFile struct {
+	SchemaVersion int          `json:"schema_version"`
+	UpdatedAt     time.Time    `json:"updated_at"`
+	Models        []ModelEntry `json:"models"`
+}
+
+// CatalogCache 保存从 Command Code 官网拉取的 Go 订阅模型列表缓存（models_cache.json）。
+type CatalogCache struct {
 	UpdatedAt      time.Time    `json:"updated_at"`
 	CatalogVersion string       `json:"catalog_version,omitempty"`
 	Models         []ModelEntry `json:"models"`
@@ -54,7 +60,7 @@ type V1Model struct {
 	ContextWindow int    `json:"context_window,omitempty"`
 }
 
-// Manager 负责线程安全地加载、轮转双配置文件、同步官网模型列表与校验放行。
+// Manager 负责线程安全地加载、轮转双配置文件、管理官网 Go 模型缓存与校验放行。
 type Manager struct {
 	mu         sync.RWMutex
 	dir        string
@@ -92,7 +98,11 @@ func (m *Manager) CurrentPath() string { return filepath.Join(m.dir, CurrentFile
 // PreviousPath 返回上一次备份的模型配置文件路径。
 func (m *Manager) PreviousPath() string { return filepath.Join(m.dir, PreviousFileName) }
 
-// Load 读取 models_current.json；若不存在则用硬编码核心模型 + 内置 Go 列表初始化。
+// CachePath 返回官网 Go 模型缓存文件路径。
+func (m *Manager) CachePath() string { return filepath.Join(m.dir, CacheFileName) }
+
+// Load 读取 models_current.json；若不存在则仅以内置三款核心模型初始化。
+// 读取旧版本配置时会自动清理旧版同步的全量模型与别名，仅保留三款核心模型。
 func (m *Manager) Load() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -101,9 +111,9 @@ func (m *Manager) Load() error {
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			initCfg := ConfigFile{
-				UpdatedAt:      time.Now(),
-				CatalogVersion: "builtin-go-v1",
-				Models:         initialMergedModels(),
+				SchemaVersion: CurrentSchemaVersion,
+				UpdatedAt:     time.Now(),
+				Models:        HardcodedCoreModels(),
 			}
 			if wErr := m.writeAtomic(m.CurrentPath(), initCfg); wErr != nil {
 				return wErr
@@ -113,11 +123,24 @@ func (m *Manager) Load() error {
 		}
 		return fmt.Errorf("读取模型配置失败: %w", err)
 	}
+
 	var cfg ConfigFile
 	if err := json.Unmarshal(raw, &cfg); err != nil {
 		return fmt.Errorf("解析 %s 失败: %w", CurrentFileName, err)
 	}
-	cfg.Models = normalizeEntries(cfg.Models)
+	norm := normalizeEntries(cfg.Models)
+	stripLegacyRemote := cfg.SchemaVersion < CurrentSchemaVersion
+	upgraded, changed := upgradeEntries(HardcodedCoreModels(), norm, stripLegacyRemote)
+	if stripLegacyRemote || changed {
+		cfg.SchemaVersion = CurrentSchemaVersion
+		cfg.Models = upgraded
+		cfg.UpdatedAt = time.Now()
+		if wErr := m.writeAtomic(m.CurrentPath(), cfg); wErr != nil {
+			return wErr
+		}
+	} else {
+		cfg.Models = upgraded
+	}
 	m.cfg = cfg
 	return nil
 }
@@ -141,7 +164,10 @@ func (m *Manager) RestorePrevious() error {
 	if err := json.Unmarshal(raw, &prev); err != nil {
 		return fmt.Errorf("解析上一次模型配置失败: %w", err)
 	}
-	prev.Models = normalizeEntries(prev.Models)
+	norm := normalizeEntries(prev.Models)
+	upgraded, _ := upgradeEntries(HardcodedCoreModels(), norm, prev.SchemaVersion < CurrentSchemaVersion)
+	prev.SchemaVersion = CurrentSchemaVersion
+	prev.Models = upgraded
 	prev.UpdatedAt = time.Now()
 	return m.saveLocked(prev)
 }
@@ -151,15 +177,11 @@ func (m *Manager) Snapshot() ConfigFile {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	out := ConfigFile{
-		UpdatedAt:      m.cfg.UpdatedAt,
-		CatalogVersion: m.cfg.CatalogVersion,
-		Models:         make([]ModelEntry, len(m.cfg.Models)),
+		SchemaVersion: m.cfg.SchemaVersion,
+		UpdatedAt:     m.cfg.UpdatedAt,
+		Models:        make([]ModelEntry, len(m.cfg.Models)),
 	}
-	for i, item := range m.cfg.Models {
-		cp := item
-		cp.Aliases = append([]string(nil), item.Aliases...)
-		out.Models[i] = cp
-	}
+	copy(out.Models, m.cfg.Models)
 	return out
 }
 
@@ -176,8 +198,7 @@ func (m *Manager) AllowedCount() (enabled, total int) {
 	return enabled, total
 }
 
-// ResolveAllowed 校验请求模型是否处于当前放行列表（按 ID 或 Aliases 大小写不敏感匹配），
-// 命中后返回上游规范化 ID。
+// ResolveAllowed 严格校验请求模型 ID 是否处于当前放行列表（先区分大小写，再忽略大小写匹配）。
 func (m *Manager) ResolveAllowed(requested string) (string, bool) {
 	req := strings.TrimSpace(requested)
 	if req == "" {
@@ -186,31 +207,14 @@ func (m *Manager) ResolveAllowed(requested string) (string, bool) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 
-	// 先做精确区分大小写匹配，再回退大小写不敏感匹配。
 	for _, item := range m.cfg.Models {
-		if !item.Enabled {
-			continue
-		}
-		if item.ID == req {
+		if item.Enabled && item.ID == req {
 			return item.ID, true
-		}
-		for _, a := range item.Aliases {
-			if a == req {
-				return item.ID, true
-			}
 		}
 	}
 	for _, item := range m.cfg.Models {
-		if !item.Enabled {
-			continue
-		}
-		if strings.EqualFold(item.ID, req) {
+		if item.Enabled && strings.EqualFold(item.ID, req) {
 			return item.ID, true
-		}
-		for _, a := range item.Aliases {
-			if strings.EqualFold(a, req) {
-				return item.ID, true
-			}
 		}
 	}
 	return "", false
@@ -238,168 +242,231 @@ func (m *Manager) AllowedV1Models() []V1Model {
 
 // SetEnabled 更新指定模型的放行状态，并轮转保存双配置文件。
 func (m *Manager) SetEnabled(id string, enabled bool) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	next := m.cloneCfgLocked()
-	found := false
-	for i := range next.Models {
-		if strings.EqualFold(next.Models[i].ID, id) {
-			next.Models[i].Enabled = enabled
-			found = true
-			break
-		}
+	updated, err := m.SetManyEnabled([]string{id}, enabled)
+	if err != nil {
+		return err
 	}
-	if !found {
+	if updated == 0 {
 		return fmt.Errorf("未找到模型: %s", id)
 	}
-	next.UpdatedAt = time.Now()
-	return m.saveLocked(next)
+	return nil
 }
 
-// SetAllEnabled 批量放行全部模型，或仅放行硬编码核心三款模型。
-func (m *Manager) SetAllEnabled(onlyCore bool) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	next := m.cloneCfgLocked()
-	coreSet := make(map[string]bool)
-	for _, c := range HardcodedCoreModels() {
-		coreSet[strings.ToLower(c.ID)] = true
+// SetManyEnabled 批量更新多款模型的放行状态，仅轮转保存一次双配置文件。
+func (m *Manager) SetManyEnabled(ids []string, enabled bool) (int, error) {
+	if len(ids) == 0 {
+		return 0, nil
 	}
-	for i := range next.Models {
-		if onlyCore {
-			next.Models[i].Enabled = coreSet[strings.ToLower(next.Models[i].ID)]
-		} else {
-			next.Models[i].Enabled = true
+	targets := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		if clean := strings.TrimSpace(id); clean != "" {
+			targets[strings.ToLower(clean)] = true
 		}
 	}
-	next.UpdatedAt = time.Now()
-	return m.saveLocked(next)
-}
-
-// AddManual 手动新增或更新一条模型配置（默认启用放行），并轮转双配置文件。
-func (m *Manager) AddManual(id, name string, aliases []string) error {
-	cleanID := strings.TrimSpace(id)
-	if cleanID == "" {
-		return errors.New("模型 ID 不能为空")
-	}
-	cleanName := strings.TrimSpace(name)
-	if cleanName == "" {
-		cleanName = cleanID
-	}
-	entry := ModelEntry{
-		ID:          cleanID,
-		Name:        cleanName,
-		Aliases:     buildAliases(cleanID, aliases),
-		MinimumPlan: "manual",
-		Source:      SourceManual,
-		Enabled:     true,
+	if len(targets) == 0 {
+		return 0, nil
 	}
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	next := m.cloneCfgLocked()
-	updated := false
+	updated := 0
+	changed := false
 	for i := range next.Models {
-		if strings.EqualFold(next.Models[i].ID, cleanID) {
-			next.Models[i].Name = entry.Name
-			next.Models[i].Aliases = mergeStrings(next.Models[i].Aliases, entry.Aliases)
-			next.Models[i].Enabled = true
-			if next.Models[i].Source != SourceHardcoded {
-				next.Models[i].Source = SourceManual
+		if targets[strings.ToLower(next.Models[i].ID)] {
+			updated++
+			if next.Models[i].Enabled != enabled {
+				next.Models[i].Enabled = enabled
+				changed = true
 			}
-			updated = true
-			break
 		}
 	}
-	if !updated {
-		next.Models = append([]ModelEntry{entry}, next.Models...)
+	if updated == 0 || !changed {
+		return updated, nil
 	}
 	next.UpdatedAt = time.Now()
-	return m.saveLocked(next)
+	if err := m.saveLocked(next); err != nil {
+		return 0, err
+	}
+	return updated, nil
+}
+
+// AddModelsFromCache 将用户在浮窗中多选的模型批量加入当前配置（默认不放行），并轮转双配置文件。
+func (m *Manager) AddModelsFromCache(entries []ModelEntry) (int, error) {
+	if len(entries) == 0 {
+		return 0, nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	next := m.cloneCfgLocked()
+	exists := make(map[string]bool, len(next.Models))
+	for _, item := range next.Models {
+		exists[strings.ToLower(item.ID)] = true
+	}
+
+	added := 0
+	for _, raw := range entries {
+		id := strings.TrimSpace(raw.ID)
+		if id == "" || exists[strings.ToLower(id)] {
+			continue
+		}
+		exists[strings.ToLower(id)] = true
+		name := strings.TrimSpace(raw.Name)
+		if name == "" {
+			name = id
+		}
+		next.Models = append(next.Models, ModelEntry{
+			ID:              id,
+			Name:            name,
+			ContextLength:   raw.ContextLength,
+			MaxOutputTokens: raw.MaxOutputTokens,
+			MinimumPlan:     raw.MinimumPlan,
+			Source:          SourceRemoteGo,
+			Enabled:         false, // 新加入的模型默认不放行，需用户在主列表手动开启。
+		})
+		added++
+	}
+	if added == 0 {
+		return 0, nil
+	}
+	next.SchemaVersion = CurrentSchemaVersion
+	next.UpdatedAt = time.Now()
+	if err := m.saveLocked(next); err != nil {
+		return 0, err
+	}
+	return added, nil
 }
 
 // Remove 从当前配置删除指定模型，并轮转双配置文件。
 func (m *Manager) Remove(id string) error {
+	removed, err := m.RemoveMany([]string{id})
+	if err != nil {
+		return err
+	}
+	if removed == 0 {
+		return fmt.Errorf("未找到模型: %s", id)
+	}
+	return nil
+}
+
+// RemoveMany 批量从当前配置移除多款模型，仅轮转保存一次双配置文件。
+func (m *Manager) RemoveMany(ids []string) (int, error) {
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	targets := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		if clean := strings.TrimSpace(id); clean != "" {
+			targets[strings.ToLower(clean)] = true
+		}
+	}
+	if len(targets) == 0 {
+		return 0, nil
+	}
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	next := m.cloneCfgLocked()
 	filtered := make([]ModelEntry, 0, len(next.Models))
-	removed := false
+	removed := 0
 	for _, item := range next.Models {
-		if strings.EqualFold(item.ID, id) {
-			removed = true
+		if targets[strings.ToLower(item.ID)] {
+			removed++
 			continue
 		}
 		filtered = append(filtered, item)
 	}
-	if !removed {
-		return fmt.Errorf("未找到模型: %s", id)
+	if removed == 0 {
+		return 0, nil
 	}
 	next.Models = filtered
 	next.UpdatedAt = time.Now()
-	return m.saveLocked(next)
+	if err := m.saveLocked(next); err != nil {
+		return 0, err
+	}
+	return removed, nil
+}
+
+// LoadCachedCatalog 读取本地 models_cache.json；文件不存在时返回空缓存且不报错。
+func (m *Manager) LoadCachedCatalog() (CatalogCache, error) {
+	raw, err := os.ReadFile(m.CachePath())
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return CatalogCache{}, nil
+		}
+		return CatalogCache{}, fmt.Errorf("读取模型缓存失败: %w", err)
+	}
+	var cache CatalogCache
+	if err := json.Unmarshal(raw, &cache); err != nil {
+		return CatalogCache{}, fmt.Errorf("解析模型缓存失败: %w", err)
+	}
+	cache.Models = normalizeEntries(cache.Models)
+	return cache, nil
 }
 
 type remoteCatalogWire struct {
 	CatalogVersion string `json:"catalogVersion"`
 	Data           []struct {
-		ID              string   `json:"id"`
-		Name            string   `json:"name"`
-		Aliases         []string `json:"aliases"`
-		Hidden          bool     `json:"hidden"`
-		ContextLength   int      `json:"context_length"`
-		MaxOutputTokens int      `json:"maxOutputTokens"`
-		MinimumPlan     string   `json:"minimumPlan"`
+		ID              string `json:"id"`
+		Name            string `json:"name"`
+		Hidden          bool   `json:"hidden"`
+		ContextLength   int    `json:"context_length"`
+		MaxOutputTokens int    `json:"maxOutputTokens"`
+		MinimumPlan     string `json:"minimumPlan"`
 	} `json:"data"`
 }
 
-// SyncRemote 从 Command Code 官网拉取最新 Go 订阅可用模型，失败时尝试读取本机 CLI 缓存；
-// 返回本次拉取到的 Go 可用模型总数，并与硬编码核心模型合并写入双配置文件。
-func (m *Manager) SyncRemote(ctx context.Context) (int, error) {
+// RefreshCatalogCache 从 Command Code 官网拉取 Go 订阅可用模型并写入 models_cache.json（不修改主列表）。
+func (m *Manager) RefreshCatalogCache(ctx context.Context) (CatalogCache, error) {
 	wire, err := m.fetchRemoteCatalog(ctx)
 	if err != nil {
-		localWire, localErr := readLocalCLICache()
-		if localErr != nil {
-			return 0, fmt.Errorf("从官网拉取模型失败且无本地 CLI 缓存: %w", err)
-		}
-		wire = localWire
+		return CatalogCache{}, fmt.Errorf("从官网拉取模型列表失败: %w", err)
 	}
 
 	var goModels []ModelEntry
+	seen := make(map[string]bool)
 	for _, raw := range wire.Data {
-		if raw.Hidden || strings.TrimSpace(raw.ID) == "" {
+		id := strings.TrimSpace(raw.ID)
+		if raw.Hidden || id == "" || !isGoPlanEligible(raw.MinimumPlan) {
 			continue
 		}
-		if !isGoPlanEligible(raw.MinimumPlan) {
+		k := strings.ToLower(id)
+		if seen[k] {
 			continue
+		}
+		seen[k] = true
+		name := strings.TrimSpace(raw.Name)
+		if name == "" {
+			name = id
 		}
 		goModels = append(goModels, ModelEntry{
-			ID:              strings.TrimSpace(raw.ID),
-			Name:            strings.TrimSpace(raw.Name),
-			Aliases:         buildAliases(raw.ID, raw.Aliases),
+			ID:              id,
+			Name:            name,
 			ContextLength:   raw.ContextLength,
 			MaxOutputTokens: raw.MaxOutputTokens,
 			MinimumPlan:     raw.MinimumPlan,
 			Source:          SourceRemoteGo,
-			Enabled:         true,
+			Enabled:         false,
 		})
 	}
 	if len(goModels) == 0 {
-		return 0, errors.New("官网返回结果中没有 Go 订阅可用模型")
+		return CatalogCache{}, errors.New("官网返回结果中没有 Go 订阅可用模型")
 	}
 
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	merged := mergeWithCoreAndExisting(HardcodedCoreModels(), goModels, m.cfg.Models)
-	next := ConfigFile{
+	cache := CatalogCache{
 		UpdatedAt:      time.Now(),
 		CatalogVersion: wire.CatalogVersion,
-		Models:         merged,
+		Models:         goModels,
 	}
-	if err := m.saveLocked(next); err != nil {
-		return 0, err
+	raw, err := json.MarshalIndent(cache, "", "  ")
+	if err != nil {
+		return CatalogCache{}, err
 	}
-	return len(goModels), nil
+	if err := writeRawAtomic(m.dir, m.CachePath(), append(raw, '\n')); err != nil {
+		return CatalogCache{}, err
+	}
+	return cache, nil
 }
 
 func (m *Manager) fetchRemoteCatalog(ctx context.Context) (remoteCatalogWire, error) {
@@ -435,34 +502,6 @@ func (m *Manager) fetchRemoteCatalog(ctx context.Context) (remoteCatalogWire, er
 	return out, nil
 }
 
-func readLocalCLICache() (remoteCatalogWire, error) {
-	var out remoteCatalogWire
-	home, err := os.UserHomeDir()
-	if err != nil || home == "" {
-		return out, errors.New("无法定位用户目录")
-	}
-	pattern := filepath.Join(home, ".commandcode", "cache", "model-catalog", "v1", "catalog-*.json")
-	matches, err := filepath.Glob(pattern)
-	if err != nil || len(matches) == 0 {
-		return out, errors.New("未发现本地 CLI 缓存")
-	}
-	sort.Strings(matches)
-	raw, err := os.ReadFile(matches[len(matches)-1])
-	if err != nil {
-		return out, err
-	}
-	var cacheEnvelope struct {
-		Body remoteCatalogWire `json:"body"`
-	}
-	if err := json.Unmarshal(raw, &cacheEnvelope); err != nil {
-		return out, err
-	}
-	if len(cacheEnvelope.Body.Data) == 0 {
-		return out, errors.New("缓存数据为空")
-	}
-	return cacheEnvelope.Body, nil
-}
-
 func isGoPlanEligible(plan string) bool {
 	p := strings.ToLower(strings.TrimSpace(plan))
 	return p == "" || p == "individual-go" || p == "go"
@@ -470,14 +509,11 @@ func isGoPlanEligible(plan string) bool {
 
 func (m *Manager) cloneCfgLocked() ConfigFile {
 	cp := ConfigFile{
-		UpdatedAt:      m.cfg.UpdatedAt,
-		CatalogVersion: m.cfg.CatalogVersion,
-		Models:         make([]ModelEntry, len(m.cfg.Models)),
+		SchemaVersion: CurrentSchemaVersion,
+		UpdatedAt:     m.cfg.UpdatedAt,
+		Models:        make([]ModelEntry, len(m.cfg.Models)),
 	}
-	for i, item := range m.cfg.Models {
-		cp.Models[i] = item
-		cp.Models[i].Aliases = append([]string(nil), item.Aliases...)
-	}
+	copy(cp.Models, m.cfg.Models)
 	return cp
 }
 
@@ -535,62 +571,58 @@ func writeRawAtomic(dir, target string, content []byte) error {
 	return nil
 }
 
-func initialMergedModels() []ModelEntry {
-	return mergeWithCoreAndExisting(HardcodedCoreModels(), BuiltinGoFallbackModels(), nil)
-}
-
-func mergeWithCoreAndExisting(core, remote, existing []ModelEntry) []ModelEntry {
+func upgradeEntries(core, existing []ModelEntry, stripLegacyRemote bool) ([]ModelEntry, bool) {
 	existingByID := make(map[string]ModelEntry, len(existing))
 	for _, item := range existing {
 		existingByID[strings.ToLower(item.ID)] = item
 	}
 
-	seen := make(map[string]bool)
-	out := make([]ModelEntry, 0, len(core)+len(remote)+len(existing))
+	out := make([]ModelEntry, 0, len(core)+len(existing))
+	seen := make(map[string]bool, len(core)+len(existing))
 
-	appendEntry := func(e ModelEntry, preserveToggle bool) {
-		k := strings.ToLower(e.ID)
-		if seen[k] {
-			return
-		}
-		seen[k] = true
-		e.Aliases = buildAliases(e.ID, e.Aliases)
-		if prev, ok := existingByID[k]; ok {
-			if preserveToggle {
-				e.Enabled = prev.Enabled
-			}
-			e.Aliases = mergeStrings(e.Aliases, prev.Aliases)
-		}
-		out = append(out, e)
-	}
-
-	// 1. 优先置顶硬编码核心模型（并合并远程获取到的上下文窗口信息）。
-	remoteByID := make(map[string]ModelEntry, len(remote))
-	for _, r := range remote {
-		remoteByID[strings.ToLower(r.ID)] = r
-	}
 	for _, c := range core {
-		if r, ok := remoteByID[strings.ToLower(c.ID)]; ok {
-			if r.ContextLength > 0 {
-				c.ContextLength = r.ContextLength
+		k := strings.ToLower(c.ID)
+		seen[k] = true
+		entry := c
+		if prev, ok := existingByID[k]; ok {
+			entry.Enabled = prev.Enabled
+			if prev.ContextLength > 0 && entry.ContextLength == 0 {
+				entry.ContextLength = prev.ContextLength
 			}
-			c.Aliases = mergeStrings(c.Aliases, r.Aliases)
+			if prev.MaxOutputTokens > 0 && entry.MaxOutputTokens == 0 {
+				entry.MaxOutputTokens = prev.MaxOutputTokens
+			}
 		}
-		appendEntry(c, true)
+		out = append(out, entry)
 	}
 
-	// 2. 合入从官网/内置 Go 清单拉取的其他 Go 订阅可用模型。
-	for _, r := range remote {
-		appendEntry(r, true)
-	}
-
-	// 3. 保留用户手动添加的模型条目。
-	for _, item := range existing {
-		if item.Source == SourceManual {
-			appendEntry(item, false)
+	if !stripLegacyRemote {
+		for _, item := range existing {
+			k := strings.ToLower(item.ID)
+			if seen[k] {
+				continue
+			}
+			seen[k] = true
+			if item.Source == SourceHardcoded {
+				item.Source = SourceRemoteGo
+			}
+			out = append(out, item)
 		}
 	}
-	return out
+
+	return out, !modelSlicesEqual(existing, out)
+}
+
+func modelSlicesEqual(a, b []ModelEntry) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func normalizeEntries(in []ModelEntry) []ModelEntry {
@@ -606,7 +638,6 @@ func normalizeEntries(in []ModelEntry) []ModelEntry {
 		if item.Name == "" {
 			item.Name = id
 		}
-		item.Aliases = buildAliases(id, item.Aliases)
 		if item.Source == "" {
 			item.Source = SourceRemoteGo
 		}
@@ -615,55 +646,13 @@ func normalizeEntries(in []ModelEntry) []ModelEntry {
 	return out
 }
 
-func buildAliases(id string, extra []string) []string {
-	var list []string
-	if idx := strings.IndexByte(id, '/'); idx >= 0 && idx+1 < len(id) {
-		short := id[idx+1:]
-		list = append(list, short)
-		if lower := strings.ToLower(short); lower != short {
-			list = append(list, lower)
-		}
-	}
-	return mergeStrings(list, extra)
-}
-
-func mergeStrings(a, b []string) []string {
-	seen := make(map[string]bool)
-	var out []string
-	add := func(s string) {
-		s = strings.TrimSpace(s)
-		if s == "" || seen[strings.ToLower(s)] {
-			return
-		}
-		seen[strings.ToLower(s)] = true
-		out = append(out, s)
-	}
-	for _, x := range a {
-		add(x)
-	}
-	for _, x := range b {
-		add(x)
-	}
-	return out
-}
-
-// HardcodedCoreModels 返回需求指定的硬编码核心模型（按 Command Code Go 官方精确 ID 配置）。
+// HardcodedCoreModels 返回需求指定的三款硬编码核心模型（按 Command Code Go 官方精确 ID 配置）。
 func HardcodedCoreModels() []ModelEntry {
 	return []ModelEntry{
 		{
 			ID:            "deepseek/deepseek-v4.1-flash",
-			Name:          "DeepSeek V4.1 Flash (latest)",
-			Aliases:       []string{"deepseek-v4.1-flash"},
+			Name:          "DeepSeek V4.1 Flash 1017",
 			ContextLength: 1000000,
-			MinimumPlan:   "individual-go",
-			Source:        SourceHardcoded,
-			Enabled:       true,
-		},
-		{
-			ID:            "xiaomi/mimo-v2.6-pro",
-			Name:          "MiMo V2.6 Pro",
-			Aliases:       []string{"mimo-v2.6-pro", "mimo-v2.6", "xiaomi/mimo-v2.6"},
-			ContextLength: 1048576,
 			MinimumPlan:   "individual-go",
 			Source:        SourceHardcoded,
 			Enabled:       true,
@@ -671,7 +660,6 @@ func HardcodedCoreModels() []ModelEntry {
 		{
 			ID:            "xiaomi/mimo-v2.6-flash",
 			Name:          "MiMo V2.6 Flash",
-			Aliases:       []string{"mimo-v2.6-flash"},
 			ContextLength: 1048576,
 			MinimumPlan:   "individual-go",
 			Source:        SourceHardcoded,
@@ -680,96 +668,10 @@ func HardcodedCoreModels() []ModelEntry {
 		{
 			ID:            "meta/muse-spark-1.3-contributor",
 			Name:          "Muse Spark 1.3 Contributor",
-			Aliases:       []string{"muse-spark-1.3-contributor"},
 			ContextLength: 1048576,
 			MinimumPlan:   "individual-go",
 			Source:        SourceHardcoded,
 			Enabled:       true,
 		},
 	}
-}
-
-// BuiltinGoFallbackModels 提供从官方 command-code CLI 提取的 Go 订阅模型离线初始清单。
-func BuiltinGoFallbackModels() []ModelEntry {
-	specs := []struct {
-		id     string
-		name   string
-		ctx    int
-		maxOut int
-		alias  []string
-	}{
-		{"gpt-6-luna", "GPT-6 Luna", 1050000, 0, nil},
-		{"gpt-5.6-luna", "GPT-5.6 Luna", 1050000, 0, nil},
-		{"deepseek/deepseek-v4-pro", "DeepSeek V4 Pro (latest)", 1000000, 0, nil},
-		{"deepseek/deepseek-v4-flash", "DeepSeek V4 Flash (latest)", 1000000, 0, nil},
-		{"deepseek/deepseek-v4-flash-vision-exp", "DeepSeek V4 Flash Vision (exp)", 1000000, 0, nil},
-		{"deepseek/deepseek-v4-flash-fast", "DeepSeek V4 Flash Fast", 1000000, 0, nil},
-		{"deepseek/deepseek-v4.1-flash-fast", "DeepSeek V4.1 Flash Fast (latest)", 1000000, 0, nil},
-		{"moonshotai/Kimi-K3.1-Pro", "Kimi K3.1 Pro", 1048576, 0, nil},
-		{"moonshotai/Kimi-K3", "Kimi K3", 1000000, 0, nil},
-		{"moonshotai/Kimi-K2.7-Code", "Kimi K2.7 Code", 256000, 0, nil},
-		{"moonshotai/Kimi-K2.7-Code-Highspeed", "Kimi K2.7 Code HighSpeed", 262000, 0, nil},
-		{"moonshotai/Kimi-K2.6", "Kimi K2.6", 256000, 0, nil},
-		{"moonshotai/Kimi-K2.5", "Kimi K2.5", 256000, 0, nil},
-		{"z-ai/glm-5.3-flash", "GLM-5.3 Flash", 1048576, 131072, nil},
-		{"z-ai/glm-5.3-flashx", "GLM-5.3 FlashX", 1000000, 131072, nil},
-		{"zai-org/GLM-5.3", "GLM-5.3", 1000000, 0, nil},
-		{"zai-org/GLM-5.2", "GLM-5.2", 1000000, 0, nil},
-		{"zai-org/GLM-5.2-Fast", "GLM-5.2 Fast", 1000000, 0, nil},
-		{"zai-org/GLM-5.1", "GLM-5.1", 200000, 0, nil},
-		{"zai-org/GLM-5", "GLM-5", 200000, 0, nil},
-		{"minimax/minimax-m3.1-flash", "MiniMax M3.1 Flash", 1000000, 0, []string{"minimax/minimax-m3.1-flash-preview"}},
-		{"MiniMaxAI/MiniMax-M3", "MiniMax M3", 1000000, 0, nil},
-		{"MiniMaxAI/MiniMax-M2.7", "MiniMax M2.7", 200000, 0, nil},
-		{"MiniMaxAI/MiniMax-M2.5", "MiniMax M2.5", 200000, 0, nil},
-		{"ornith/ornith-1.5-122b", "Ornith 1.5 122B", 262144, 0, nil},
-		{"Qwen/Qwen4-Max", "Qwen 4 Max", 1000000, 0, nil},
-		{"Qwen/Qwen3.8-Omni-Flash", "Qwen 3.8 Omni Flash", 1000000, 131072, nil},
-		{"Qwen/Qwen3.8-Max-0902", "Qwen 3.8 Max 0902", 1000000, 0, nil},
-		{"Qwen/Qwen3.8-Max", "Qwen 3.8 Max", 1000000, 0, nil},
-		{"Qwen/Qwen3.8-27B", "Qwen 3.8 27B", 262144, 32768, nil},
-		{"Qwen/Qwen3.8-Flash", "Qwen 3.8 Flash", 1000000, 0, nil},
-		{"Qwen/Qwen3.7-Max", "Qwen 3.7 Max", 1000000, 0, nil},
-		{"Qwen/Qwen3.7-Plus", "Qwen 3.7 Plus", 1000000, 0, nil},
-		{"Qwen/Qwen3.7-Flash", "Qwen 3.7 Flash", 1000000, 0, nil},
-		{"Qwen/Qwen3.6-Max-Preview", "Qwen 3.6 Max Preview", 200000, 0, nil},
-		{"Qwen/Qwen3.6-Plus", "Qwen 3.6 Plus", 200000, 0, nil},
-		{"meituan/LongCat-2.0", "LongCat 2.0", 1048576, 0, nil},
-		{"stepfun/Step-5-Preview", "Step 5 Preview", 1000000, 0, nil},
-		{"stepfun/Step-3.7-Flash", "Step 3.7 Flash", 256000, 0, nil},
-		{"stepfun/Step-3.5-Flash", "Step 3.5 Flash", 262144, 0, nil},
-		{"tencent/hy3-paid", "Tencent Hy3", 262144, 0, nil},
-		{"tencent/hy4", "Tencent Hy4", 1024000, 0, nil},
-		{"tencent/hy4-flash", "Tencent Hy4 Flash", 1024000, 0, nil},
-		{"tencent/hy4-preview", "Tencent Hy4 Preview", 1048576, 0, nil},
-		{"nvidia/nemotron-3-ultra-550b-a55b", "Nemotron 3 Ultra", 1000000, 0, nil},
-		{"nvidia/nemotron-3.5-super-vl", "Nemotron 3.5 Super VL", 262144, 0, nil},
-		{"thinkingmachines/inkling", "Inkling", 256000, 0, nil},
-		{"thinkingmachines/inkling-small", "Inkling Small", 1000000, 0, nil},
-		{"thinkingmachines/inkling-2-mini", "Inkling 2 Mini", 1048576, 0, nil},
-		{"recursive/flint-v1.0:free", "Flint", 262144, 0, nil},
-		{"stealth/glyph-cluster:free", "Glyph Cluster", 256000, 256000, nil},
-		{"inclusionai/ling-3.1-flash", "Ling 3.1 Flash", 262144, 32768, nil},
-		{"inclusionai/ling-3.1-flash-1019", "Ling 3.1 Flash 1019", 1000000, 262144, nil},
-		{"meta/muse-spark-1.2-contributor", "Muse Spark 1.2 Contributor", 1048576, 0, nil},
-		{"meta/muse-spark-open", "Muse Spark Open", 1048576, 0, nil},
-		{"meta/muse-ember", "Muse Ember", 1048576, 0, nil},
-		{"xai/grok-4.5", "Grok 4.5", 500000, 0, nil},
-		{"mistral/mistral-large-4", "Mistral Large 4", 524288, 262144, nil},
-	}
-
-	out := make([]ModelEntry, 0, len(specs))
-	for _, s := range specs {
-		out = append(out, ModelEntry{
-			ID:              s.id,
-			Name:            s.name,
-			Aliases:         buildAliases(s.id, s.alias),
-			ContextLength:   s.ctx,
-			MaxOutputTokens: s.maxOut,
-			MinimumPlan:     "individual-go",
-			Source:          SourceRemoteGo,
-			Enabled:         true,
-		})
-	}
-	return out
 }
