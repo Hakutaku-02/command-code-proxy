@@ -1,0 +1,80 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestResolveLogDir(t *testing.T) {
+	t.Run("环境变量覆盖优先", func(t *testing.T) {
+		custom := t.TempDir()
+		t.Setenv("CMDC_PROXY_LOG_DIR", custom)
+		got, err := ResolveLogDir()
+		if err != nil {
+			t.Fatalf("ResolveLogDir failed: %v", err)
+		}
+		if got != custom {
+			t.Fatalf("got %q, want %q", got, custom)
+		}
+	})
+
+	t.Run("安装版使用 LocalAppData 标准目录", func(t *testing.T) {
+		exeDir := t.TempDir()
+		localAppData := filepath.Join(t.TempDir(), "LocalAppData")
+		got, err := resolveLogDir("installed", exeDir, localAppData, "", "")
+		if err != nil {
+			t.Fatalf("resolveLogDir failed: %v", err)
+		}
+		want := filepath.Join(localAppData, "cmdc-proxy", "logs")
+		if got != want {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+	})
+
+	t.Run("BuildFlavour 为 portable 时使用同目录 logs", func(t *testing.T) {
+		exeDir := t.TempDir()
+		localAppData := filepath.Join(t.TempDir(), "LocalAppData")
+		got, err := resolveLogDir("portable", exeDir, localAppData, "", "")
+		if err != nil {
+			t.Fatalf("resolveLogDir failed: %v", err)
+		}
+		want := filepath.Join(exeDir, "logs")
+		if got != want {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+	})
+
+	t.Run("存在 .portable 标记文件时走便携目录", func(t *testing.T) {
+		exeDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(exeDir, ".portable"), nil, 0o600); err != nil {
+			t.Fatalf("write marker: %v", err)
+		}
+		localAppData := filepath.Join(t.TempDir(), "LocalAppData")
+		got, err := resolveLogDir("installed", exeDir, localAppData, "", "")
+		if err != nil {
+			t.Fatalf("resolveLogDir failed: %v", err)
+		}
+		want := filepath.Join(exeDir, "logs")
+		if got != want {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+	})
+
+	t.Run("便携路径不可写时回退到标准本地目录", func(t *testing.T) {
+		base := t.TempDir()
+		// 在 exeDir 下预先放一个同名常规文件 "logs"，使 MkdirAll(logs) 失败模拟只读/不可创建目录。
+		if err := os.WriteFile(filepath.Join(base, "logs"), []byte("blocker"), 0o600); err != nil {
+			t.Fatalf("write blocker: %v", err)
+		}
+		localAppData := filepath.Join(t.TempDir(), "LocalAppData")
+		got, err := resolveLogDir("portable", base, localAppData, "", "")
+		if err != nil {
+			t.Fatalf("resolveLogDir failed: %v", err)
+		}
+		want := filepath.Join(localAppData, "cmdc-proxy", "logs")
+		if got != want {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+	})
+}

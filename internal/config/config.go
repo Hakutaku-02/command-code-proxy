@@ -6,14 +6,20 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 const (
+	AppName           = "cmdc-proxy"
 	DefaultListenHost = "127.0.0.1"
 	DefaultPort       = 11459
 	DefaultCCVersion  = "1.62.1"
 	configFileName    = "proxy_gui_config.json"
 )
+
+// BuildFlavour 标识程序打包形态：默认为 "installed"（安装版），
+// 打便携包时可通过 -ldflags "-X cmdc-proxy/internal/config.BuildFlavour=portable" 覆盖。
+var BuildFlavour = "installed"
 
 // Config 保存桌面端网关的可持久化设置。
 type Config struct {
@@ -59,6 +65,68 @@ func ResolveDir() (string, error) {
 		return "", err
 	}
 	return filepath.Join(base, "cmdc-pak"), nil
+}
+
+// ResolveLogDir 返回持久化日志目录：
+// 1. 优先读取 CMDC_PROXY_LOG_DIR（便于测试隔离）；
+// 2. 若为便携版（BuildFlavour=="portable" 或可执行文件同目录存在 .portable / portable 文件）
+//    且同目录可写，则返回 <exe目录>/logs；
+// 3. 安装版（或便携目录不可写时回退）严格按 Windows 规范使用 %LocalAppData%\cmdc-proxy\logs。
+func ResolveLogDir() (string, error) {
+	if override := strings.TrimSpace(os.Getenv("CMDC_PROXY_LOG_DIR")); override != "" {
+		return override, nil
+	}
+	var exeDir string
+	if exePath, err := os.Executable(); err == nil && exePath != "" {
+		exeDir = filepath.Dir(exePath)
+	}
+	cacheDir, _ := os.UserCacheDir()
+	cfgDir, _ := os.UserConfigDir()
+	return resolveLogDir(BuildFlavour, exeDir, os.Getenv("LOCALAPPDATA"), cacheDir, cfgDir)
+}
+
+func resolveLogDir(buildFlavour, exeDir, localAppData, cacheDir, cfgDir string) (string, error) {
+	portable := strings.EqualFold(strings.TrimSpace(buildFlavour), "portable") || hasPortableMarker(exeDir)
+	if portable && exeDir != "" {
+		candidate := filepath.Join(exeDir, "logs")
+		if ensureWritableDir(candidate) == nil {
+			return candidate, nil
+		}
+	}
+	for _, base := range []string{localAppData, cacheDir, cfgDir} {
+		base = strings.TrimSpace(base)
+		if base != "" {
+			return filepath.Join(base, AppName, "logs"), nil
+		}
+	}
+	return "", errors.New("无法确定本地日志目录")
+}
+
+func hasPortableMarker(exeDir string) bool {
+	if exeDir == "" {
+		return false
+	}
+	for _, name := range []string{".portable", "portable"} {
+		info, err := os.Stat(filepath.Join(exeDir, name))
+		if err == nil && !info.IsDir() {
+			return true
+		}
+	}
+	return false
+}
+
+func ensureWritableDir(dir string) error {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, ".write-probe-*")
+	if err != nil {
+		return err
+	}
+	name := f.Name()
+	_ = f.Close()
+	_ = os.Remove(name)
+	return nil
 }
 
 // Load 从配置目录加载网关配置；若文件不存在则返回默认配置。
