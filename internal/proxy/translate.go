@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"runtime"
 	"strings"
 	"time"
@@ -42,9 +41,10 @@ type UpstreamEvent struct {
 
 // NormalizedRequest 保存经模型白名单校验并转换后的上游请求负载。
 type NormalizedRequest struct {
-	Model   string
-	Stream  bool
-	Payload map[string]any
+	Model      string
+	Stream     bool
+	WorkingDir string
+	Payload    map[string]any
 }
 
 func baseCCConfig(workingDir string) map[string]any {
@@ -61,14 +61,74 @@ func baseCCConfig(workingDir string) map[string]any {
 	}
 }
 
-func resolveWorkingDir(cwd string) string {
+func resolveWorkingDir(cwd string, texts ...string) string {
 	if s := strings.TrimSpace(cwd); s != "" {
 		return s
 	}
-	if wd, err := os.Getwd(); err == nil && strings.TrimSpace(wd) != "" {
-		return wd
+	for _, txt := range texts {
+		if dir := extractWorkingDirFromText(txt); dir != "" {
+			return dir
+		}
 	}
 	return "."
+}
+
+var workingDirPrefixes = []string{
+	"primary working directory:",
+	"current working directory:",
+	"working directory:",
+}
+
+func extractWorkingDirFromText(text string) string {
+	if strings.TrimSpace(text) == "" {
+		return ""
+	}
+	for _, line := range strings.Split(text, "\n") {
+		trimmed := strings.TrimSpace(strings.TrimLeft(line, " \t\r-*"))
+		if trimmed == "" {
+			continue
+		}
+		lower := strings.ToLower(trimmed)
+		for _, prefix := range workingDirPrefixes {
+			if !strings.HasPrefix(lower, prefix) {
+				continue
+			}
+			val := strings.TrimSpace(trimmed[len(prefix):])
+			if strings.HasPrefix(val, "\"") && strings.HasSuffix(val, "\".") {
+				val = strings.TrimSuffix(val, ".")
+			}
+			if strings.HasPrefix(val, "\"") && strings.HasSuffix(val, "\"") {
+				var unquoted string
+				if json.Unmarshal([]byte(val), &unquoted) == nil {
+					val = strings.TrimSpace(unquoted)
+				} else {
+					val = strings.TrimSpace(strings.Trim(val, "\""))
+				}
+			} else {
+				val = strings.TrimSpace(strings.Trim(val, "`"))
+			}
+			if val != "" && !strings.Contains(val, "{{") {
+				return val
+			}
+		}
+	}
+	return ""
+}
+
+// NormalizeFinishReason 将上游返回的结束原因（如 tool-calls / content-filter）规范为 OpenAI 标准值。
+func NormalizeFinishReason(raw string, hasToolCalls bool) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "tool-calls", "tool_calls", "tool_use":
+		return "tool_calls"
+	case "content-filter", "content_filter":
+		return "content_filter"
+	case "length", "max_tokens", "max_output_tokens":
+		return "length"
+	}
+	if hasToolCalls {
+		return "tool_calls"
+	}
+	return "stop"
 }
 
 func toUserContentParts(raw any) []map[string]any {
@@ -237,8 +297,9 @@ func BuildFromChatCompletions(body []byte, cwd string, resolveModel func(string)
 	}
 
 	stream, _ := raw["stream"].(bool)
-	var sysPrompt string
+	sysPrompt := appendSystemPrompt("", extractText(raw["system"]))
 	ccMsgs := make([]map[string]any, 0)
+	userTexts := make([]string, 0)
 	toolNamesByID := make(map[string]string)
 
 	if msgs, ok := raw["messages"].([]any); ok {
@@ -320,6 +381,9 @@ func BuildFromChatCompletions(body []byte, cwd string, resolveModel func(string)
 					"content": parts,
 				})
 			default:
+				if txt := extractText(m["content"]); txt != "" {
+					userTexts = append(userTexts, txt)
+				}
 				ccMsgs = append(ccMsgs, map[string]any{
 					"role":    "user",
 					"content": toUserContentParts(m["content"]),
@@ -352,15 +416,16 @@ func BuildFromChatCompletions(body []byte, cwd string, resolveModel func(string)
 		params["reasoning_effort"] = strings.TrimSpace(effort)
 	}
 
+	workingDir := resolveWorkingDir(cwd, append([]string{sysPrompt}, userTexts...)...)
 	payload := map[string]any{
-		"config":         baseCCConfig(resolveWorkingDir(cwd)),
+		"config":         baseCCConfig(workingDir),
 		"memory":         "",
 		"taste":          nil,
 		"skills":         nil,
 		"permissionMode": "standard",
 		"params":         params,
 	}
-	return NormalizedRequest{Model: canonicalID, Stream: stream, Payload: payload}, nil
+	return NormalizedRequest{Model: canonicalID, Stream: stream, WorkingDir: workingDir, Payload: payload}, nil
 }
 
 // ParseNDJSONStream 逐行解析 CC /alpha/generate 返回的 NDJSON（也兼容带 data: 前缀的 SSE 行）。
@@ -426,6 +491,12 @@ func parseSingleLine(line string) (UpstreamEvent, bool) {
 			Type:     "tool-call",
 			ToolCall: &UpstreamToolCall{ID: id, Name: name, Args: argsJSON},
 		}, true
+	case "tool-input-start", "tool-input-delta", "tool-input-end",
+		"text-start", "text-end",
+		"reasoning-start", "reasoning-end",
+		"tool-result", "provider-metadata", "cache-write-tokens",
+		"start", "start-step", "finish-step", "file", "source":
+		return UpstreamEvent{}, false
 	case "finish":
 		reason := firstStr(obj, "finishReason", "reason")
 		if reason == "" {
@@ -450,8 +521,10 @@ func parseSingleLine(line string) (UpstreamEvent, bool) {
 		}
 		return UpstreamEvent{Type: "error", Error: msg}, true
 	default:
-		if txt := firstStr(obj, "text", "delta"); txt != "" {
-			return UpstreamEvent{Type: "text-delta", Text: txt}, true
+		if evType == "" {
+			if txt := firstStr(obj, "text", "delta"); txt != "" {
+				return UpstreamEvent{Type: "text-delta", Text: txt}, true
+			}
 		}
 		if errObj, ok := obj["error"].(map[string]any); ok {
 			return UpstreamEvent{Type: "error", Error: firstStr(errObj, "message", "error")}, true

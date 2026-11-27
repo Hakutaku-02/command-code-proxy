@@ -322,7 +322,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 
 	cfg := s.currentConfig()
 	meta := cc.RequestMeta{
-		Cwd:        firstHeaderOrQuery(r, "x-cwd", "cwd"),
+		Cwd:        nreq.WorkingDir,
 		SessionID:  firstHeaderOrQuery(r, "x-session-id", "session_id"),
 		CLIVersion: cfg.CommandCodeVersion,
 	}
@@ -444,7 +444,6 @@ func (s *Server) relayChatBuffered(w http.ResponseWriter, body io.Reader, model 
 		msg["reasoning_content"] = reasonBuf.String()
 	}
 	if len(toolCalls) > 0 {
-		finishReason = "tool_calls"
 		tcs := make([]map[string]any, 0, len(toolCalls))
 		for _, tc := range toolCalls {
 			tcs = append(tcs, map[string]any{
@@ -458,6 +457,7 @@ func (s *Server) relayChatBuffered(w http.ResponseWriter, body io.Reader, model 
 		}
 		msg["tool_calls"] = tcs
 	}
+	finishReason = NormalizeFinishReason(finishReason, len(toolCalls) > 0)
 
 	id := fmt.Sprintf("%d", time.Now().UnixNano())
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -548,13 +548,7 @@ func (s *Server) relayChatStream(w http.ResponseWriter, body io.Reader, model st
 			}
 		case "finish", "abort":
 			usage = ev.Usage
-			fin := ev.FinishReason
-			if fin == "" {
-				fin = "stop"
-			}
-			if toolIdx > 0 && fin == "stop" {
-				fin = "tool_calls"
-			}
+			fin := NormalizeFinishReason(ev.FinishReason, toolIdx > 0)
 			emit(map[string]any{
 				"id":      "chatcmpl-" + id,
 				"object":  "chat.completion.chunk",
