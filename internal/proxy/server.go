@@ -18,7 +18,10 @@ import (
 	"cmdc-proxy/internal/models"
 )
 
-const maxLogEntries = 200
+const (
+	maxLogEntries       = 100
+	maxRequestBodyBytes = 128 * 1024 * 1024 // 允许单次长任务请求体最大 128 MiB
+)
 
 // LogEntry 记录单次本地代理请求的摘要信息。
 type LogEntry struct {
@@ -29,9 +32,11 @@ type LogEntry struct {
 	Account      string    `json:"account"`
 	Status       int       `json:"status"`
 	DurationMs   int64     `json:"duration_ms"`
-	InputTokens  int64     `json:"input_tokens"`
-	OutputTokens int64     `json:"output_tokens"`
-	Error        string    `json:"error,omitempty"`
+	RequestBytes    int64     `json:"request_bytes,omitempty"`
+	InputTokens     int64     `json:"input_tokens"`
+	OutputTokens    int64     `json:"output_tokens"`
+	CacheReadTokens int64     `json:"cache_read_tokens,omitempty"`
+	Error           string    `json:"error,omitempty"`
 }
 
 // Stats 汇总代理运行期间的全局累计指标。
@@ -48,29 +53,84 @@ type Stats struct {
 
 // Server 托管本地 HTTP 网关生命周期、模型白名单放行、账号路由与日志。
 type Server struct {
-	mu       sync.RWMutex
-	store    *accounts.Store
-	client   *cc.Client
-	catalog  *models.Manager
-	cfg      config.Config
-	srv      *http.Server
-	ln       net.Listener
-	running  bool
-	stats    Stats
-	logs     []LogEntry
-	onUpdate func()
+	mu           sync.RWMutex
+	store        *accounts.Store
+	client       *cc.Client
+	catalog      *models.Manager
+	cfg          config.Config
+	srv          *http.Server
+	ln           net.Listener
+	running      bool
+	stats        Stats
+	logs         []LogEntry
+	logger       *FileLogger
+	maxBodyBytes int64
+	onUpdate     func()
 }
 
 // NewServer 创建网关服务实例；onUpdate 在状态、统计或日志变化时触发（供 GUI 刷新）。
 func NewServer(store *accounts.Store, client *cc.Client, catalog *models.Manager, cfg config.Config, onUpdate func()) *Server {
 	cfg.Normalize()
 	return &Server{
-		store:    store,
-		client:   client,
-		catalog:  catalog,
-		cfg:      cfg,
-		onUpdate: onUpdate,
+		store:        store,
+		client:       client,
+		catalog:      catalog,
+		cfg:          cfg,
+		maxBodyBytes: maxRequestBodyBytes,
+		onUpdate:     onUpdate,
 	}
+}
+
+// EnableFileLogging 启用磁盘 JSONL 持久化，并回读最近 100 条历史日志到界面展示。
+func (s *Server) EnableFileLogging(logDir string) error {
+	fl, err := NewFileLogger(logDir)
+	if err != nil {
+		return err
+	}
+	recent, _ := fl.LoadRecent(maxLogEntries)
+
+	s.mu.Lock()
+	old := s.logger
+	s.logger = fl
+	if len(recent) > 0 {
+		combined := make([]LogEntry, 0, len(s.logs)+len(recent))
+		combined = append(combined, s.logs...)
+		combined = append(combined, recent...)
+		if len(combined) > maxLogEntries {
+			combined = combined[:maxLogEntries]
+		}
+		s.logs = combined
+	}
+	s.mu.Unlock()
+
+	if old != nil && old != fl {
+		_ = old.Close()
+	}
+	s.notify()
+	return nil
+}
+
+// CloseLogger 关闭持久化日志文件句柄，供程序退出时调用。
+func (s *Server) CloseLogger() error {
+	s.mu.Lock()
+	fl := s.logger
+	s.logger = nil
+	s.mu.Unlock()
+	if fl != nil {
+		return fl.Close()
+	}
+	return nil
+}
+
+// RecordSystemLog 记录系统或生命周期事件到内存列表与磁盘日志，不影响请求成败统计。
+func (s *Server) RecordSystemLog(path string, status int, msg string) {
+	s.appendLog(LogEntry{
+		Timestamp: time.Now(),
+		Method:    "SYS",
+		Path:      path,
+		Status:    status,
+		Error:     msg,
+	})
 }
 
 // Handler 返回完整的 HTTP 路由处理器（仅保留 /v1/models 与 /v1/chat/completions）。
@@ -185,12 +245,19 @@ func (s *Server) notify() {
 }
 
 func (s *Server) appendLog(entry LogEntry) {
+	if entry.Timestamp.IsZero() {
+		entry.Timestamp = time.Now()
+	}
+	entry.Error = truncateUTF8(entry.Error, maxStoredErrorBytes)
+
 	s.mu.Lock()
-	s.stats.TotalRequests++
-	if entry.Status >= 200 && entry.Status < 400 && entry.Error == "" {
-		s.stats.SuccessRequests++
-	} else if entry.Method != "SYS" {
-		s.stats.FailedRequests++
+	if entry.Method != "SYS" {
+		s.stats.TotalRequests++
+		if entry.Status >= 200 && entry.Status < 400 && entry.Error == "" {
+			s.stats.SuccessRequests++
+		} else {
+			s.stats.FailedRequests++
+		}
 	}
 	s.stats.InputTokens += entry.InputTokens
 	s.stats.OutputTokens += entry.OutputTokens
@@ -199,7 +266,12 @@ func (s *Server) appendLog(entry LogEntry) {
 	if len(s.logs) > maxLogEntries {
 		s.logs = s.logs[:maxLogEntries]
 	}
+	logger := s.logger
 	s.mu.Unlock()
+
+	if logger != nil {
+		_ = logger.Append(entry)
+	}
 	s.notify()
 }
 
@@ -270,11 +342,35 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	start := time.Now()
-	body, err := io.ReadAll(io.LimitReader(r.Body, 16*1024*1024))
+	limit := s.maxBodyBytes
+	if limit <= 0 {
+		limit = maxRequestBodyBytes
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, limit)
+	body, err := io.ReadAll(r.Body)
 	if err != nil {
-		writeErrorJSON(w, http.StatusBadRequest, "invalid_request_error", err.Error())
+		status := http.StatusBadRequest
+		errType := "invalid_request_error"
+		msg := fmt.Sprintf("读取请求体失败: %v", err)
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			status = http.StatusRequestEntityTooLarge
+			errType = "request_too_large"
+			msg = fmt.Sprintf("请求体超过 %d 字节上限", limit)
+		}
+		s.appendLog(LogEntry{
+			Timestamp:    start,
+			Method:       r.Method,
+			Path:         r.URL.Path,
+			Status:       status,
+			DurationMs:   time.Since(start).Milliseconds(),
+			RequestBytes: int64(len(body)),
+			Error:        msg,
+		})
+		writeErrorJSON(w, status, errType, msg)
 		return
 	}
+	reqBytes := int64(len(body))
 
 	var resolve func(string) (string, bool)
 	if s.catalog != nil {
@@ -288,12 +384,13 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			errType = "model_not_allowed"
 		}
 		s.appendLog(LogEntry{
-			Timestamp:  start,
-			Method:     r.Method,
-			Path:       r.URL.Path,
-			Status:     http.StatusBadRequest,
-			DurationMs: time.Since(start).Milliseconds(),
-			Error:      err.Error(),
+			Timestamp:    start,
+			Method:       r.Method,
+			Path:         r.URL.Path,
+			Status:       http.StatusBadRequest,
+			DurationMs:   time.Since(start).Milliseconds(),
+			RequestBytes: reqBytes,
+			Error:        err.Error(),
 		})
 		writeErrorJSON(w, http.StatusBadRequest, errType, err.Error())
 		return
@@ -302,12 +399,13 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	acc, err := s.store.Active()
 	if err != nil {
 		s.appendLog(LogEntry{
-			Timestamp: start,
-			Method:    r.Method,
-			Path:      r.URL.Path,
-			Model:     nreq.Model,
-			Status:    http.StatusUnauthorized,
-			Error:     err.Error(),
+			Timestamp:    start,
+			Method:       r.Method,
+			Path:         r.URL.Path,
+			Model:        nreq.Model,
+			Status:       http.StatusUnauthorized,
+			RequestBytes: reqBytes,
+			Error:        err.Error(),
 		})
 		writeErrorJSON(w, http.StatusUnauthorized, "authentication_error", err.Error())
 		return
@@ -329,14 +427,15 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	resp, err := s.client.Generate(r.Context(), acc.APIKey, nreq.Payload, meta)
 	if err != nil {
 		s.appendLog(LogEntry{
-			Timestamp:  start,
-			Method:     r.Method,
-			Path:       r.URL.Path,
-			Model:      nreq.Model,
-			Account:    accLabel,
-			Status:     http.StatusBadGateway,
-			DurationMs: time.Since(start).Milliseconds(),
-			Error:      err.Error(),
+			Timestamp:    start,
+			Method:       r.Method,
+			Path:         r.URL.Path,
+			Model:        nreq.Model,
+			Account:      accLabel,
+			Status:       http.StatusBadGateway,
+			DurationMs:   time.Since(start).Milliseconds(),
+			RequestBytes: reqBytes,
+			Error:        err.Error(),
 		})
 		writeErrorJSON(w, http.StatusBadGateway, "upstream_error", "上游请求失败: "+err.Error())
 		return
@@ -350,14 +449,15 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			msg = resp.Status
 		}
 		s.appendLog(LogEntry{
-			Timestamp:  start,
-			Method:     r.Method,
-			Path:       r.URL.Path,
-			Model:      nreq.Model,
-			Account:    accLabel,
-			Status:     resp.StatusCode,
-			DurationMs: time.Since(start).Milliseconds(),
-			Error:      msg,
+			Timestamp:    start,
+			Method:       r.Method,
+			Path:         r.URL.Path,
+			Model:        nreq.Model,
+			Account:      accLabel,
+			Status:       resp.StatusCode,
+			DurationMs:   time.Since(start).Milliseconds(),
+			RequestBytes: reqBytes,
+			Error:        msg,
 		})
 		writeErrorJSON(w, resp.StatusCode, "upstream_error", msg)
 		return
@@ -380,16 +480,18 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		status = http.StatusBadGateway
 	}
 	s.appendLog(LogEntry{
-		Timestamp:    start,
-		Method:       r.Method,
-		Path:         r.URL.Path,
-		Model:        nreq.Model,
-		Account:      accLabel,
-		Status:       status,
-		DurationMs:   time.Since(start).Milliseconds(),
-		InputTokens:  usage.InputTokens,
-		OutputTokens: usage.OutputTokens,
-		Error:        streamErr,
+		Timestamp:       start,
+		Method:          r.Method,
+		Path:            r.URL.Path,
+		Model:           nreq.Model,
+		Account:         accLabel,
+		Status:          status,
+		DurationMs:      time.Since(start).Milliseconds(),
+		RequestBytes:    reqBytes,
+		InputTokens:     usage.InputTokens,
+		OutputTokens:    usage.OutputTokens,
+		CacheReadTokens: usage.CacheReadTokens,
+		Error:           streamErr,
 	})
 }
 
@@ -472,13 +574,23 @@ func (s *Server) relayChatBuffered(w http.ResponseWriter, body io.Reader, model 
 				"finish_reason": finishReason,
 			},
 		},
-		"usage": map[string]any{
-			"prompt_tokens":     usage.InputTokens,
-			"completion_tokens": usage.OutputTokens,
-			"total_tokens":      usage.InputTokens + usage.OutputTokens,
-		},
+		"usage": buildOpenAIUsage(usage),
 	})
 	return usage, upstreamErr
+}
+
+func buildOpenAIUsage(u UpstreamUsage) map[string]any {
+	out := map[string]any{
+		"prompt_tokens":     u.InputTokens,
+		"completion_tokens": u.OutputTokens,
+		"total_tokens":      u.InputTokens + u.OutputTokens,
+	}
+	if u.CacheReadTokens > 0 {
+		out["prompt_tokens_details"] = map[string]any{
+			"cached_tokens": u.CacheReadTokens,
+		}
+	}
+	return out
 }
 
 func (s *Server) relayChatStream(w http.ResponseWriter, body io.Reader, model string) (UpstreamUsage, string) {
@@ -557,11 +669,7 @@ func (s *Server) relayChatStream(w http.ResponseWriter, body io.Reader, model st
 				"choices": []map[string]any{
 					{"index": 0, "delta": map[string]any{}, "finish_reason": fin},
 				},
-				"usage": map[string]any{
-					"prompt_tokens":     usage.InputTokens,
-					"completion_tokens": usage.OutputTokens,
-					"total_tokens":      usage.InputTokens + usage.OutputTokens,
-				},
+				"usage": buildOpenAIUsage(usage),
 			})
 		case "error":
 			streamErr = ev.Error
