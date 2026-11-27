@@ -12,6 +12,7 @@ import (
 	"cmdc-proxy/internal/cc"
 	"cmdc-proxy/internal/config"
 	"cmdc-proxy/internal/models"
+	"cmdc-proxy/internal/stats"
 )
 
 func setupTestServer(t *testing.T, upstream http.HandlerFunc) (*Server, *models.Manager, *httptest.Server, func()) {
@@ -323,5 +324,58 @@ func TestWorkingDirExtractionAndToolCallFinishReason(t *testing.T) {
 	msg0, _ := ch0["message"].(map[string]any)
 	if content, _ := msg0["content"].(string); content != "" {
 		t.Fatalf("expected empty buffered message.content on pure tool-call turn, got %q", content)
+	}
+}
+
+func TestStatsStoreRecordsGatewayRequests(t *testing.T) {
+	srv, _, gw, cleanup := setupTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/alpha/generate" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = io.WriteString(w,
+			"{\"type\":\"tool-call\",\"toolCallId\":\"c1\",\"toolName\":\"bash\",\"input\":{\"cmd\":\"ls\"}}\n"+
+				"{\"type\":\"finish\",\"finishReason\":\"tool-calls\",\"totalUsage\":{\"inputTokens\":30,\"outputTokens\":15,\"inputTokenDetails\":{\"cacheReadTokens\":10}}}\n")
+	})
+	defer cleanup()
+
+	st, err := stats.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("stats.NewStore: %v", err)
+	}
+	srv.SetStatsStore(st)
+
+	req, err := http.NewRequest(http.MethodPost, gw.URL+"/v1/chat/completions",
+		strings.NewReader(`{"model":"deepseek/deepseek-v4.1-flash","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	req.Header.Set("x-cwd", `D:\Projects\my-agent`)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("Do stream req: %v", err)
+	}
+	_, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+
+	// 未放行模型应记为失败事件
+	badResp, err := http.Post(gw.URL+"/v1/chat/completions", "application/json",
+		strings.NewReader(`{"model":"unknown-model","messages":[{"role":"user","content":"hi"}]}`))
+	if err != nil {
+		t.Fatalf("POST unknown model: %v", err)
+	}
+	badResp.Body.Close()
+
+	events, _ := st.Snapshot()
+	if len(events) != 2 {
+		t.Fatalf("expected 2 recorded events, got %d", len(events))
+	}
+	ev0 := events[0]
+	if !ev0.Success || !ev0.Stream || ev0.Project != "my-agent" || ev0.ToolCalls != 1 || ev0.InputTokens != 30 || ev0.OutputTokens != 15 || ev0.CacheReadTokens != 10 {
+		t.Fatalf("unexpected first stats event: %+v", ev0)
+	}
+	ev1 := events[1]
+	if ev1.Success || ev1.Status != http.StatusBadRequest || ev1.Model != "unknown-model" {
+		t.Fatalf("unexpected failed stats event: %+v", ev1)
 	}
 }

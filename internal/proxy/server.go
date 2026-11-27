@@ -16,22 +16,24 @@ import (
 	"cmdc-proxy/internal/cc"
 	"cmdc-proxy/internal/config"
 	"cmdc-proxy/internal/models"
+	"cmdc-proxy/internal/stats"
 )
 
 const maxLogEntries = 200
 
 // LogEntry 记录单次本地代理请求的摘要信息。
 type LogEntry struct {
-	Timestamp    time.Time `json:"timestamp"`
-	Method       string    `json:"method"`
-	Path         string    `json:"path"`
-	Model        string    `json:"model"`
-	Account      string    `json:"account"`
-	Status       int       `json:"status"`
-	DurationMs   int64     `json:"duration_ms"`
-	InputTokens  int64     `json:"input_tokens"`
-	OutputTokens int64     `json:"output_tokens"`
-	Error        string    `json:"error,omitempty"`
+	Timestamp       time.Time `json:"timestamp"`
+	Method          string    `json:"method"`
+	Path            string    `json:"path"`
+	Model           string    `json:"model"`
+	Account         string    `json:"account"`
+	Status          int       `json:"status"`
+	DurationMs      int64     `json:"duration_ms"`
+	InputTokens     int64     `json:"input_tokens"`
+	OutputTokens    int64     `json:"output_tokens"`
+	CacheReadTokens int64     `json:"cache_read_tokens,omitempty"`
+	Error           string    `json:"error,omitempty"`
 }
 
 // Stats 汇总代理运行期间的全局累计指标。
@@ -48,17 +50,25 @@ type Stats struct {
 
 // Server 托管本地 HTTP 网关生命周期、模型白名单放行、账号路由与日志。
 type Server struct {
-	mu       sync.RWMutex
-	store    *accounts.Store
-	client   *cc.Client
-	catalog  *models.Manager
-	cfg      config.Config
-	srv      *http.Server
-	ln       net.Listener
-	running  bool
-	stats    Stats
-	logs     []LogEntry
-	onUpdate func()
+	mu         sync.RWMutex
+	store      *accounts.Store
+	client     *cc.Client
+	catalog    *models.Manager
+	statsStore *stats.Store
+	cfg        config.Config
+	srv        *http.Server
+	ln         net.Listener
+	running    bool
+	stats      Stats
+	logs       []LogEntry
+	onUpdate   func()
+}
+
+// SetStatsStore 绑定持久化统计存储，用于记录经过网关的每次 AI 请求。
+func (s *Server) SetStatsStore(st *stats.Store) {
+	s.mu.Lock()
+	s.statsStore = st
+	s.mu.Unlock()
 }
 
 // NewServer 创建网关服务实例；onUpdate 在状态、统计或日志变化时触发（供 GUI 刷新）。
@@ -212,6 +222,41 @@ func (s *Server) addCacheTokens(n int64) {
 	s.mu.Unlock()
 }
 
+func (s *Server) recordChatResult(entry LogEntry, workingDir string, stream bool, toolCalls int) {
+	s.appendLog(entry)
+	s.mu.RLock()
+	st := s.statsStore
+	s.mu.RUnlock()
+	if st == nil {
+		return
+	}
+	_ = st.Record(stats.Event{
+		Timestamp:       entry.Timestamp,
+		Model:           entry.Model,
+		WorkingDir:      workingDir,
+		Stream:          stream,
+		Status:          entry.Status,
+		Success:         entry.Status >= 200 && entry.Status < 400 && entry.Error == "",
+		DurationMs:      entry.DurationMs,
+		InputTokens:     entry.InputTokens,
+		OutputTokens:    entry.OutputTokens,
+		CacheReadTokens: entry.CacheReadTokens,
+		ToolCalls:       toolCalls,
+		Error:           entry.Error,
+	})
+}
+
+func peekRequestModelAndStream(body []byte) (model string, stream bool) {
+	var raw struct {
+		Model  string `json:"model"`
+		Stream bool   `json:"stream"`
+	}
+	if json.Unmarshal(body, &raw) == nil {
+		return strings.TrimSpace(raw.Model), raw.Stream
+	}
+	return "", false
+}
+
 func (s *Server) currentConfig() config.Config {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -287,28 +332,31 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		if errors.Is(err, ErrModelNotAllowed) {
 			errType = "model_not_allowed"
 		}
-		s.appendLog(LogEntry{
+		reqModel, reqStream := peekRequestModelAndStream(body)
+		s.recordChatResult(LogEntry{
 			Timestamp:  start,
 			Method:     r.Method,
 			Path:       r.URL.Path,
+			Model:      reqModel,
 			Status:     http.StatusBadRequest,
 			DurationMs: time.Since(start).Milliseconds(),
 			Error:      err.Error(),
-		})
+		}, cwd, reqStream, 0)
 		writeErrorJSON(w, http.StatusBadRequest, errType, err.Error())
 		return
 	}
 
 	acc, err := s.store.Active()
 	if err != nil {
-		s.appendLog(LogEntry{
-			Timestamp: start,
-			Method:    r.Method,
-			Path:      r.URL.Path,
-			Model:     nreq.Model,
-			Status:    http.StatusUnauthorized,
-			Error:     err.Error(),
-		})
+		s.recordChatResult(LogEntry{
+			Timestamp:  start,
+			Method:     r.Method,
+			Path:       r.URL.Path,
+			Model:      nreq.Model,
+			Status:     http.StatusUnauthorized,
+			DurationMs: time.Since(start).Milliseconds(),
+			Error:      err.Error(),
+		}, nreq.WorkingDir, nreq.Stream, 0)
 		writeErrorJSON(w, http.StatusUnauthorized, "authentication_error", err.Error())
 		return
 	}
@@ -328,7 +376,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 	resp, err := s.client.Generate(r.Context(), acc.APIKey, nreq.Payload, meta)
 	if err != nil {
-		s.appendLog(LogEntry{
+		s.recordChatResult(LogEntry{
 			Timestamp:  start,
 			Method:     r.Method,
 			Path:       r.URL.Path,
@@ -337,7 +385,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			Status:     http.StatusBadGateway,
 			DurationMs: time.Since(start).Milliseconds(),
 			Error:      err.Error(),
-		})
+		}, nreq.WorkingDir, nreq.Stream, 0)
 		writeErrorJSON(w, http.StatusBadGateway, "upstream_error", "上游请求失败: "+err.Error())
 		return
 	}
@@ -349,7 +397,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		if msg == "" {
 			msg = resp.Status
 		}
-		s.appendLog(LogEntry{
+		s.recordChatResult(LogEntry{
 			Timestamp:  start,
 			Method:     r.Method,
 			Path:       r.URL.Path,
@@ -358,17 +406,18 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			Status:     resp.StatusCode,
 			DurationMs: time.Since(start).Milliseconds(),
 			Error:      msg,
-		})
+		}, nreq.WorkingDir, nreq.Stream, 0)
 		writeErrorJSON(w, resp.StatusCode, "upstream_error", msg)
 		return
 	}
 
 	var usage UpstreamUsage
+	var toolCalls int
 	var streamErr string
 	if nreq.Stream {
-		usage, streamErr = s.relayChatStream(w, resp.Body, nreq.Model)
+		usage, toolCalls, streamErr = s.relayChatStream(w, resp.Body, nreq.Model)
 	} else {
-		usage, streamErr = s.relayChatBuffered(w, resp.Body, nreq.Model)
+		usage, toolCalls, streamErr = s.relayChatBuffered(w, resp.Body, nreq.Model)
 	}
 
 	s.addCacheTokens(usage.CacheReadTokens)
@@ -379,18 +428,19 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	if streamErr != "" && !nreq.Stream {
 		status = http.StatusBadGateway
 	}
-	s.appendLog(LogEntry{
-		Timestamp:    start,
-		Method:       r.Method,
-		Path:         r.URL.Path,
-		Model:        nreq.Model,
-		Account:      accLabel,
-		Status:       status,
-		DurationMs:   time.Since(start).Milliseconds(),
-		InputTokens:  usage.InputTokens,
-		OutputTokens: usage.OutputTokens,
-		Error:        streamErr,
-	})
+	s.recordChatResult(LogEntry{
+		Timestamp:       start,
+		Method:          r.Method,
+		Path:            r.URL.Path,
+		Model:           nreq.Model,
+		Account:         accLabel,
+		Status:          status,
+		DurationMs:      time.Since(start).Milliseconds(),
+		InputTokens:     usage.InputTokens,
+		OutputTokens:    usage.OutputTokens,
+		CacheReadTokens: usage.CacheReadTokens,
+		Error:           streamErr,
+	}, nreq.WorkingDir, nreq.Stream, toolCalls)
 }
 
 func firstHeaderOrQuery(r *http.Request, headerKey, queryKey string) string {
@@ -400,7 +450,7 @@ func firstHeaderOrQuery(r *http.Request, headerKey, queryKey string) string {
 	return strings.TrimSpace(r.URL.Query().Get(queryKey))
 }
 
-func (s *Server) relayChatBuffered(w http.ResponseWriter, body io.Reader, model string) (UpstreamUsage, string) {
+func (s *Server) relayChatBuffered(w http.ResponseWriter, body io.Reader, model string) (UpstreamUsage, int, string) {
 	var textBuf, reasonBuf strings.Builder
 	var toolCalls []UpstreamToolCall
 	var usage UpstreamUsage
@@ -429,11 +479,11 @@ func (s *Server) relayChatBuffered(w http.ResponseWriter, body io.Reader, model 
 	})
 	if err != nil {
 		writeErrorJSON(w, http.StatusBadGateway, "upstream_error", err.Error())
-		return usage, err.Error()
+		return usage, len(toolCalls), err.Error()
 	}
 	if upstreamErr != "" && textBuf.Len() == 0 && len(toolCalls) == 0 {
 		writeErrorJSON(w, http.StatusBadGateway, "upstream_error", upstreamErr)
-		return usage, upstreamErr
+		return usage, len(toolCalls), upstreamErr
 	}
 
 	msg := map[string]any{
@@ -478,10 +528,10 @@ func (s *Server) relayChatBuffered(w http.ResponseWriter, body io.Reader, model 
 			"total_tokens":      usage.InputTokens + usage.OutputTokens,
 		},
 	})
-	return usage, upstreamErr
+	return usage, len(toolCalls), upstreamErr
 }
 
-func (s *Server) relayChatStream(w http.ResponseWriter, body io.Reader, model string) (UpstreamUsage, string) {
+func (s *Server) relayChatStream(w http.ResponseWriter, body io.Reader, model string) (UpstreamUsage, int, string) {
 	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
@@ -576,5 +626,5 @@ func (s *Server) relayChatStream(w http.ResponseWriter, body io.Reader, model st
 	if flusher != nil {
 		flusher.Flush()
 	}
-	return usage, streamErr
+	return usage, toolIdx, streamErr
 }
