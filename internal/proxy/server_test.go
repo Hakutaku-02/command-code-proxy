@@ -68,14 +68,14 @@ func TestChatCompletionsAllowedAndModelMapping(t *testing.T) {
 	})
 	defer cleanup()
 
-	// 1. 短名 alias 自动对齐到 Command Code 官方全名并放行，且校验发往上游的封包 Schema
+	// 1. 严格匹配三款内置核心模型官方全名并放行，且校验发往上游的封包 Schema
 	for _, tc := range []struct {
 		reqModel string
 		wantSent string
 	}{
-		{"deepseek-v4.1-flash", "deepseek/deepseek-v4.1-flash"},
-		{"mimo-v2.6", "xiaomi/mimo-v2.6-pro"},
-		{"muse-spark-1.3-contributor", "meta/muse-spark-1.3-contributor"},
+		{"deepseek/deepseek-v4.1-flash", "deepseek/deepseek-v4.1-flash"},
+		{"xiaomi/mimo-v2.6-flash", "xiaomi/mimo-v2.6-flash"},
+		{"meta/muse-spark-1.3-contributor", "meta/muse-spark-1.3-contributor"},
 	} {
 		reqBody := `{"model":"` + tc.reqModel + `","messages":[{"role":"user","content":"hi"}]}`
 		resp, err := http.Post(gw.URL+"/v1/chat/completions", "application/json", strings.NewReader(reqBody))
@@ -97,7 +97,7 @@ func TestChatCompletionsAllowedAndModelMapping(t *testing.T) {
 			t.Fatalf("buffered usage.prompt_tokens_details.cached_tokens=%v, want 3 (usage=%+v)", ptDet["cached_tokens"], uMap)
 		}
 	}
-	if len(seenModels) != 3 || seenModels[0] != "deepseek/deepseek-v4.1-flash" || seenModels[1] != "xiaomi/mimo-v2.6-pro" || seenModels[2] != "meta/muse-spark-1.3-contributor" {
+	if len(seenModels) != 3 || seenModels[0] != "deepseek/deepseek-v4.1-flash" || seenModels[1] != "xiaomi/mimo-v2.6-flash" || seenModels[2] != "meta/muse-spark-1.3-contributor" {
 		t.Fatalf("unexpected upstream models: %v", seenModels)
 	}
 
@@ -159,22 +159,24 @@ func TestChatCompletionsAllowedAndModelMapping(t *testing.T) {
 		t.Fatalf("expected CacheReadTokens=3 in logged entry, got %+v", snapLogs)
 	}
 
-	// 3. 未知模型与禁用模型直接拒绝
-	badResp, err := http.Post(gw.URL+"/v1/chat/completions", "application/json", strings.NewReader(`{"model":"gpt-4o-unknown","messages":[{"role":"user","content":"hi"}]}`))
-	if err != nil {
-		t.Fatalf("POST bad model: %v", err)
-	}
-	var badOut map[string]any
-	_ = json.NewDecoder(badResp.Body).Decode(&badOut)
-	badResp.Body.Close()
-	if badResp.StatusCode != http.StatusBadRequest {
-		t.Fatalf("unknown model expected 400, got %d", badResp.StatusCode)
+	// 3. 未知模型、短名（无别名回退）与禁用模型直接拒绝
+	for _, rejected := range []string{"gpt-4o-unknown", "deepseek-v4.1-flash"} {
+		badResp, err := http.Post(gw.URL+"/v1/chat/completions", "application/json", strings.NewReader(`{"model":"`+rejected+`","messages":[{"role":"user","content":"hi"}]}`))
+		if err != nil {
+			t.Fatalf("POST bad model %s: %v", rejected, err)
+		}
+		var badOut map[string]any
+		_ = json.NewDecoder(badResp.Body).Decode(&badOut)
+		badResp.Body.Close()
+		if badResp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("rejected model %s expected 400, got %d", rejected, badResp.StatusCode)
+		}
 	}
 
 	if err := mgr.SetEnabled("meta/muse-spark-1.3-contributor", false); err != nil {
 		t.Fatalf("SetEnabled false: %v", err)
 	}
-	disResp, _ := http.Post(gw.URL+"/v1/chat/completions", "application/json", strings.NewReader(`{"model":"muse-spark-1.3-contributor","messages":[{"role":"user","content":"hi"}]}`))
+	disResp, _ := http.Post(gw.URL+"/v1/chat/completions", "application/json", strings.NewReader(`{"model":"meta/muse-spark-1.3-contributor","messages":[{"role":"user","content":"hi"}]}`))
 	disResp.Body.Close()
 	if disResp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("disabled model expected 400, got %d", disResp.StatusCode)
