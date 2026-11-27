@@ -24,15 +24,17 @@ import (
 	"cmdc-proxy/internal/config"
 	"cmdc-proxy/internal/models"
 	"cmdc-proxy/internal/proxy"
+	"cmdc-proxy/internal/stats"
 )
 
 // GatewayApp 持有桌面窗口、托盘、配置、模型目录、账号与代理服务运行时状态。
 type GatewayApp struct {
-	configDir string
-	store     *accounts.Store
-	client    *cc.Client
-	catalog   *models.Manager
-	srv       *proxy.Server
+	configDir  string
+	store      *accounts.Store
+	client     *cc.Client
+	catalog    *models.Manager
+	statsStore *stats.Store
+	srv        *proxy.Server
 
 	win      *mygo.Window
 	tray     *mygo.Tray
@@ -62,6 +64,15 @@ type GatewayApp struct {
 	showManualAccount bool
 	manualName        string
 	manualAPIKey      string
+
+	// 数据可视化页状态与聚合结果缓存（仅主线程 view() 读写）。
+	statsRangeIdx     int
+	statsProjectDir   string
+	statsProjectSort  int
+	statsConfirmClear bool
+	cachedStatsVer    uint64
+	cachedStatsKey    string
+	cachedSummary     stats.Summary
 }
 
 // Run 初始化配置、账号存储、模型目录与本地代理并启动 mygo 主事件循环。
@@ -91,12 +102,18 @@ func Run() error {
 	if err != nil {
 		return fmt.Errorf("初始化模型目录失败: %w", err)
 	}
+	statsStore, err := stats.NewStore(cfgDir)
+	if err != nil {
+		log.Printf("加载历史统计失败，将从空统计起步: %v", err)
+		statsStore, _ = stats.NewStore("")
+	}
 
 	app := &GatewayApp{
 		configDir:    cfgDir,
 		store:        store,
 		client:       client,
 		catalog:      catalog,
+		statsStore:   statsStore,
 		cfg:          cfg,
 		quotas:       make(map[string]cc.QuotaInfo),
 		quotaLoading: make(map[string]bool),
@@ -104,6 +121,10 @@ func Run() error {
 		hostInput:    cfg.ListenHost,
 	}
 	app.srv = proxy.NewServer(store, client, catalog, cfg, app.onServiceUpdate)
+	app.srv.SetStatsStore(statsStore)
+	if statsStore != nil {
+		statsStore.SetOnChange(app.onStatsUpdate)
+	}
 
 	mygo.App.SetName("CMDC Proxy")
 	mygo.App.OnBeforeQuit(func(*mygo.QuitEvent) {
@@ -121,8 +142,8 @@ func (a *GatewayApp) ready() {
 	startHidden := os.Getenv("CMDC_PROXY_START_HIDDEN") == "1"
 	a.win = mygo.NewWindow(mygo.WindowOptions{
 		Title:     "Command Code 本地网关",
-		Width:     920,
-		Height:    660,
+		Width:     980,
+		Height:    700,
 		MinWidth:  740,
 		MinHeight: 540,
 		Hidden:    startHidden,
@@ -192,6 +213,12 @@ func (a *GatewayApp) onServiceUpdate() {
 		a.win.Invalidate()
 	}
 	mygo.RunOnMain(a.syncTrayLabel)
+}
+
+func (a *GatewayApp) onStatsUpdate() {
+	if a.win != nil {
+		a.win.Invalidate()
+	}
 }
 
 func (a *GatewayApp) syncTrayLabel() {
@@ -490,15 +517,17 @@ func (a *GatewayApp) view(c *ui.Context) {
 			ui.Text(c, notice).FontSize(12).TextColor(col)
 		}
 
-		ui.Tabs(c, &a.tab, "概览与设置", "模型配置", "账号与配额", "请求日志")
+		ui.Tabs(c, &a.tab, "概览与设置", "数据统计", "模型配置", "账号与配额", "请求日志")
 		ui.Divider(c)
 
 		switch a.tab {
 		case 0:
 			a.viewOverviewTab(c, t, stats)
 		case 1:
-			a.viewModelsTab(c, t)
+			a.viewStatsTab(c, t)
 		case 2:
+			a.viewModelsTab(c, t)
+		case 3:
 			a.viewAccountsTab(c, t, activeID, accList)
 		default:
 			a.viewLogsTab(c, t, logs)
