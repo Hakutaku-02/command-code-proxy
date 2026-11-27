@@ -90,6 +90,11 @@ func TestChatCompletionsAllowedAndModelMapping(t *testing.T) {
 		if out["model"] != tc.wantSent {
 			t.Fatalf("response model=%v, want %s", out["model"], tc.wantSent)
 		}
+		uMap, _ := out["usage"].(map[string]any)
+		ptDet, _ := uMap["prompt_tokens_details"].(map[string]any)
+		if cached, _ := ptDet["cached_tokens"].(float64); cached != 3 {
+			t.Fatalf("buffered usage.prompt_tokens_details.cached_tokens=%v, want 3 (usage=%+v)", ptDet["cached_tokens"], uMap)
+		}
 	}
 	if len(seenModels) != 3 || seenModels[0] != "deepseek/deepseek-v4.1-flash" || seenModels[1] != "xiaomi/mimo-v2.6-pro" || seenModels[2] != "meta/muse-spark-1.3-contributor" {
 		t.Fatalf("unexpected upstream models: %v", seenModels)
@@ -144,6 +149,13 @@ func TestChatCompletionsAllowedAndModelMapping(t *testing.T) {
 	sResp.Body.Close()
 	if !strings.Contains(string(rawSSE), `"content":"hello "`) || !strings.Contains(string(rawSSE), "data: [DONE]") {
 		t.Fatalf("unexpected SSE:\n%s", rawSSE)
+	}
+	if !strings.Contains(string(rawSSE), `"prompt_tokens_details":{"cached_tokens":3}`) {
+		t.Fatalf("expected prompt_tokens_details.cached_tokens in SSE usage, got:\n%s", rawSSE)
+	}
+	_, snapLogs := srv.Snapshot()
+	if len(snapLogs) == 0 || snapLogs[0].CacheReadTokens != 3 {
+		t.Fatalf("expected CacheReadTokens=3 in logged entry, got %+v", snapLogs)
 	}
 
 	// 3. 未知模型与禁用模型直接拒绝
@@ -323,5 +335,126 @@ func TestWorkingDirExtractionAndToolCallFinishReason(t *testing.T) {
 	msg0, _ := ch0["message"].(map[string]any)
 	if content, _ := msg0["content"].(string); content != "" {
 		t.Fatalf("expected empty buffered message.content on pure tool-call turn, got %q", content)
+	}
+}
+
+func TestLargeRequestOver16MiBAndMaxBytesRejection(t *testing.T) {
+	var seenUserBytes int
+	srv, _, gw, cleanup := setupTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, "bad json", http.StatusBadRequest)
+			return
+		}
+		pMap, _ := body["params"].(map[string]any)
+		msgs, _ := pMap["messages"].([]any)
+		if len(msgs) > 0 {
+			m0, _ := msgs[0].(map[string]any)
+			parts, _ := m0["content"].([]any)
+			if len(parts) > 0 {
+				p0, _ := parts[0].(map[string]any)
+				txt, _ := p0["text"].(string)
+				seenUserBytes = len(txt)
+			}
+		}
+		_, _ = io.WriteString(w, "{\"type\":\"text-delta\",\"text\":\"ok\"}\n{\"type\":\"finish\",\"finishReason\":\"stop\"}\n")
+	})
+	defer cleanup()
+
+	logDir := t.TempDir()
+	if err := srv.EnableFileLogging(logDir); err != nil {
+		t.Fatalf("EnableFileLogging: %v", err)
+	}
+	defer srv.CloseLogger()
+
+	// 1. 超过旧 16 MiB 上限的 20 MiB 请求应完整通过，不再被静默截断。
+	bigContent := strings.Repeat("a", 20*1024*1024)
+	reqBody := `{"model":"deepseek/deepseek-v4.1-flash","stream":false,"messages":[{"role":"user","content":"` + bigContent + `"}]}`
+	resp, err := http.Post(gw.URL+"/v1/chat/completions", "application/json", strings.NewReader(reqBody))
+	if err != nil {
+		t.Fatalf("POST 20MiB request: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("20MiB request expected 200, got %d", resp.StatusCode)
+	}
+	if seenUserBytes != len(bigContent) {
+		t.Fatalf("upstream received %d bytes, want %d", seenUserBytes, len(bigContent))
+	}
+
+	// 2. 超出 MaxBytesReader 上限应显式返回 413 并记录到磁盘日志。
+	srv.maxBodyBytes = 1024
+	overResp, err := http.Post(gw.URL+"/v1/chat/completions", "application/json",
+		strings.NewReader(`{"model":"deepseek/deepseek-v4.1-flash","messages":[{"role":"user","content":"`+strings.Repeat("b", 4096)+`"}]}`))
+	if err != nil {
+		t.Fatalf("POST over-limit request: %v", err)
+	}
+	var errOut map[string]any
+	_ = json.NewDecoder(overResp.Body).Decode(&errOut)
+	overResp.Body.Close()
+	if overResp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 on oversized request, got %d (%+v)", overResp.StatusCode, errOut)
+	}
+
+	_, logs := srv.Snapshot()
+	if len(logs) < 2 || logs[0].Status != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected logged 413 entry, got %+v", logs)
+	}
+	if logs[1].RequestBytes <= 20*1024*1024 {
+		t.Fatalf("expected 20MiB request_bytes recorded, got %d", logs[1].RequestBytes)
+	}
+}
+
+func TestServerReloadsLatest100LogsOnRestart(t *testing.T) {
+	logDir := t.TempDir()
+	fl, err := NewFileLogger(logDir)
+	if err != nil {
+		t.Fatalf("NewFileLogger: %v", err)
+	}
+	for i := 1; i <= 125; i++ {
+		if err := fl.Append(LogEntry{
+			Method: "POST",
+			Path:   "/v1/chat/completions",
+			Model:  strings.Repeat("m", 1) + string(rune('a'+(i%26))),
+			Status: 200,
+			InputTokens: int64(i),
+		}); err != nil {
+			t.Fatalf("seed log %d: %v", i, err)
+		}
+	}
+	_ = fl.Close()
+
+	srv, _, _, cleanup := setupTestServer(t, func(w http.ResponseWriter, r *http.Request) {})
+	defer cleanup()
+	if err := srv.EnableFileLogging(logDir); err != nil {
+		t.Fatalf("EnableFileLogging: %v", err)
+	}
+	defer srv.CloseLogger()
+
+	stats, logs := srv.Snapshot()
+	if len(logs) != 100 {
+		t.Fatalf("expected 100 reloaded logs, got %d", len(logs))
+	}
+	if logs[0].InputTokens != 125 || logs[99].InputTokens != 26 {
+		t.Fatalf("unexpected log window: first=%d last=%d", logs[0].InputTokens, logs[99].InputTokens)
+	}
+	if stats.TotalRequests != 0 {
+		t.Fatalf("reloading history must not inflate current session stats, got %+v", stats)
+	}
+
+	// 清空界面内存日志不应删除磁盘文件。
+	srv.ClearLogs()
+	_, afterClear := srv.Snapshot()
+	if len(afterClear) != 0 {
+		t.Fatalf("expected 0 in-memory logs after ClearLogs, got %d", len(afterClear))
+	}
+	fl2, err := NewFileLogger(logDir)
+	if err != nil {
+		t.Fatalf("reopen logger: %v", err)
+	}
+	defer fl2.Close()
+	persisted, _ := fl2.LoadRecent(100)
+	if len(persisted) != 100 {
+		t.Fatalf("expected disk logs preserved after ClearLogs, got %d", len(persisted))
 	}
 }
