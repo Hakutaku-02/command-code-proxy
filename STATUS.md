@@ -18,8 +18,10 @@
   7. 将请求体读取上限从 `16 MiB` 静默截断改为 `128 MiB` `http.MaxBytesReader`（超限显式返回 `413` 并记入日志），实现按天切分 + 20 MiB 分片 + 14 天清理的 JSONL 磁盘日志持久化（区分 Portable `<exe目录>\logs` 与安装版 `%LocalAppData%\cmdc-proxy\logs`），并在桌面端展示与重启回读最新 100 条日志。
   8. 修复 OpenAI 响应 `usage` 缺失 `prompt_tokens_details.cached_tokens` 导致客户端缓存命中率始终显示 0% 的问题，并在 `LogEntry` 与界面日志行中补全 `cache_read_tokens` 记录。
   9. 调整 `.gitignore`（移除 `STATUS.md` 忽略规则、忽略 `.idea/`），将 `STATUS.md` 正式纳入 Git 版本管理。
+  10. 新增 `build/{portable,setup}/.gitkeep` 与统一构建脚本 `build.ps1`，并在 `.gitignore` 补充忽略 `build/*/logs/`，使所有 worktree 统一按 `build\setup\` 与 `build\portable\` 存放产物而不污染代码根目录。
 - **涉及的文件**：
   - `main.go`
+  - `build.ps1`、`build/{portable,setup}/.gitkeep`
   - `internal/config/{config.go,config_test.go}`
   - `internal/accounts/{store.go,exec_windows.go,exec_other.go,store_test.go}`
   - `internal/models/{catalog.go,catalog_test.go}`
