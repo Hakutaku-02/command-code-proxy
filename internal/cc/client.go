@@ -120,6 +120,7 @@ func (c *Client) Generate(ctx context.Context, apiKey string, payload any, meta 
 	req.Header.Set("User-Agent", "cli")
 	req.Header.Set("Authorization", "Bearer "+apiKey)
 	req.Header.Set("x-command-code-version", ver)
+	req.Header.Set("x-cli-environment", "production")
 	req.Header.Set("x-project-slug", slug)
 	req.Header.Set("x-taste-learning", "false")
 	req.Header.Set("x-co-flag", "false")
