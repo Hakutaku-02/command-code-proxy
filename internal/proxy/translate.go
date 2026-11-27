@@ -553,10 +553,12 @@ func extractUsage(obj map[string]any) UpstreamUsage {
 	}
 	u.InputTokens = numField(usageMap, "inputTokens", "prompt_tokens", "input_tokens")
 	u.OutputTokens = numField(usageMap, "outputTokens", "completion_tokens", "output_tokens")
-	u.CacheReadTokens = numField(usageMap, "cacheReadTokens", "cache_read_input_tokens")
-	if det, ok := usageMap["inputTokenDetails"].(map[string]any); ok {
-		if c := numField(det, "cacheReadTokens", "cachedTokens"); c > 0 && u.CacheReadTokens == 0 {
-			u.CacheReadTokens = c
+	u.CacheReadTokens = numField(usageMap, "cacheReadTokens", "cachedInputTokens", "cache_read_input_tokens", "cache_read_tokens", "prompt_cache_hit_tokens", "cached_tokens")
+	for _, detKey := range []string{"inputTokenDetails", "prompt_tokens_details"} {
+		if det, ok := usageMap[detKey].(map[string]any); ok && u.CacheReadTokens == 0 {
+			if c := numField(det, "cacheReadTokens", "cachedTokens", "cached_tokens", "cache_read_tokens"); c > 0 {
+				u.CacheReadTokens = c
+			}
 		}
 	}
 	return u

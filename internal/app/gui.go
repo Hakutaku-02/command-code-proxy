@@ -81,9 +81,12 @@ func Run() error {
 	if err != nil {
 		return err
 	}
+	var bootWarnings []string
 	cfg, err := config.Load(cfgDir)
 	if err != nil {
-		log.Printf("加载配置失败，使用默认值: %v", err)
+		msg := fmt.Sprintf("加载配置失败，使用默认值: %v", err)
+		log.Print(msg)
+		bootWarnings = append(bootWarnings, msg)
 		cfg = config.Default()
 	}
 	store, err := accounts.NewStore(cfgDir)
@@ -91,7 +94,9 @@ func Run() error {
 		return fmt.Errorf("初始化账号存储失败: %w", err)
 	}
 	if err := store.Load(); err != nil {
-		log.Printf("读取已有账号池失败: %v", err)
+		msg := fmt.Sprintf("读取已有账号池失败: %v", err)
+		log.Print(msg)
+		bootWarnings = append(bootWarnings, msg)
 	}
 
 	cliVer := cc.DetectCLIVersion(cfg.CommandCodeVersion)
@@ -125,6 +130,18 @@ func Run() error {
 	if statsStore != nil {
 		statsStore.SetOnChange(app.onStatsUpdate)
 	}
+	if logDir, err := config.ResolveLogDir(); err != nil {
+		msg := fmt.Sprintf("解析日志目录失败，将仅保留内存日志: %v", err)
+		log.Print(msg)
+		bootWarnings = append(bootWarnings, msg)
+	} else if err := app.srv.EnableFileLogging(logDir); err != nil {
+		msg := fmt.Sprintf("初始化磁盘日志失败 (%s): %v", logDir, err)
+		log.Print(msg)
+		bootWarnings = append(bootWarnings, msg)
+	}
+	for _, w := range bootWarnings {
+		app.srv.RecordSystemLog("startup", 500, w)
+	}
 
 	mygo.App.SetName("CMDC Proxy")
 	mygo.App.OnBeforeQuit(func(*mygo.QuitEvent) {
@@ -133,6 +150,7 @@ func Run() error {
 		stopCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		_ = app.srv.Stop(stopCtx)
+		_ = app.srv.CloseLogger()
 	})
 	mygo.App.WhenReady(app.ready)
 	return mygo.App.Run()
@@ -179,7 +197,9 @@ func (a *GatewayApp) ready() {
 		Menu:    menu,
 	})
 	if err != nil {
-		log.Printf("初始化系统托盘失败: %v", err)
+		msg := fmt.Sprintf("初始化系统托盘失败: %v", err)
+		log.Print(msg)
+		a.srv.RecordSystemLog("tray", 500, msg)
 	} else {
 		a.tray = tray
 		tray.OnClick(func() {
@@ -1028,6 +1048,12 @@ func (a *GatewayApp) viewLogsTab(c *ui.Context, t *ui.Theme, logs []proxy.LogEnt
 						entry.InputTokens,
 						entry.OutputTokens,
 					)
+					if entry.CacheReadTokens > 0 {
+						line += fmt.Sprintf(" cached:%d", entry.CacheReadTokens)
+					}
+					if entry.RequestBytes > 0 {
+						line += "  |  req:" + formatByteSize(entry.RequestBytes)
+					}
 					if entry.Error != "" {
 						line += "  |  " + entry.Error
 					}
@@ -1036,6 +1062,21 @@ func (a *GatewayApp) viewLogsTab(c *ui.Context, t *ui.Theme, logs []proxy.LogEnt
 			})
 		})
 	})
+}
+
+func formatByteSize(n int64) string {
+	const (
+		kb = 1024
+		mb = 1024 * kb
+	)
+	switch {
+	case n >= mb:
+		return fmt.Sprintf("%.1fMB", float64(n)/float64(mb))
+	case n >= kb:
+		return fmt.Sprintf("%.1fKB", float64(n)/float64(kb))
+	default:
+		return fmt.Sprintf("%dB", n)
+	}
 }
 
 func formatResetCountdown(resetAtMs int64) string {
