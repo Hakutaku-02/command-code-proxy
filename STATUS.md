@@ -21,6 +21,8 @@
   10. 新增 `build/{portable,setup}/.gitkeep` 与统一构建脚本 `build.ps1`，并在 `.gitignore` 补充忽略 `build/*/logs/`，使所有 worktree 统一按 `build\setup\` 与 `build\portable\` 存放产物而不污染代码根目录。
   11. 新增 `internal/stats`（JSONL 持久化 `usage_events.jsonl` 与多维度聚合）与「数据统计」标签页（Token 趋势柱状图、模型排行、健康度环形图与按项目工作目录统计，不区分账号）。
   12. 将 `HardcodedCoreModels()` 调整为仅内置三款核心模型（`DeepSeek V4.1 Flash 1017` -> `deepseek/deepseek-v4.1-flash`、`MiMo V2.6 Flash` -> `xiaomi/mimo-v2.6-flash`、`Muse Spark 1.3 Contributor` -> `meta/muse-spark-1.3-contributor`），彻底移除模型别名与旧版全量预置列表；新增独立官网 Go 模型缓存（`models_cache.json`）与「添加放行模型」多选浮窗（空缓存显示「暂无模型」、支持浮窗内更新缓存、搜索与合并「全选未添加 / 取消全选」切换，新加入模型默认不放行），启动加载旧配置时自动清理旧 `remote-go` 残留并置顶核心三款；「模型配置」移除「全部放行」「仅放行核心三款」、来源标签与单行删除按钮，条目仅展示名称、ID 及「复制 ID」按钮，左侧提供多选框配合筛选行合并「全选 / 取消全选」、智能「批量放行 / 批量禁用」与「批量删除」（操作后清空勾选），右侧仅保留无边框的「已放行 / 未放行 + 开关」。
+  13. 首页「概览与设置」接入持久化 `stats.Store`：顶部提供 `24小时 / 7天` 联动切换与 4 张核心卡片（请求次数、输入/输出 Tokens、**缓存读取与命中率** `cached/(input+cached)`、已放行模型），中部左右并排展示固定 **30 天日历热力图**与 **Token 消耗折线面积图**（均支持悬停提示且不按账号区分），下方并排展示等高对齐的「网关参数」（窄窗口自动换行不溢出）与「接入端点」。
+  14. 扩展代理层（`translate.go`/`server.go`）与统计存储（`stats/store.go`）采集 `cache_write_tokens`（缓存写入）与 `reasoning_tokens`（思考输出），并重构「数据统计」页为 Token 深度拆解视图：包含 Token 全景 5 段结构条与 3 个效率指标（上下文命中率、单次平均体量、输入/输出比）、趋势图「用量构成 / 缓存命中率」切换、模型与项目宽敞拆解卡、高消耗请求 Top 10（支持「净消耗 / 总上下文」双排序切换）以及底部单行紧凑「服务健康摘要」，全页在 `740px` 最窄宽度下自适应换行不错位。
 - **涉及的文件**：
   - `main.go`
   - `build.ps1`、`build/{portable,setup}/.gitkeep`
@@ -28,9 +30,9 @@
   - `internal/accounts/{store.go,exec_windows.go,exec_other.go,store_test.go}`
   - `internal/models/{catalog.go,catalog_test.go}`
   - `internal/cc/{client.go,oauth.go,oauth_test.go}`
-  - `internal/stats/{store.go,aggregate.go,store_test.go}`
+  - `internal/stats/{store.go,aggregate.go,overview.go,store_test.go}`
   - `internal/proxy/{translate.go,logger.go,logger_test.go,server.go,server_test.go}`
-  - `internal/app/{gui.go,model_picker.go,stats_view.go,stats_view_test.go}`
+  - `internal/app/{gui.go,model_picker.go,overview_charts.go,stats_view.go,stats_view_test.go}`
   - `go.mod`、`go.sum`、`.gitignore`、`STATUS.md`
 - **接口契约变化**：无接口契约变更；对外仍只提供 `GET /v1/models` 与 `POST /v1/chat/completions`（非白名单模型返回 `400 model_not_allowed`，单次请求体上限 `128 MiB`，超限返回 `413 request_too_large`，工具调用流结束固定返回 `"finish_reason":"tool_calls"`）。
 
@@ -42,5 +44,5 @@
 
 ## 四、下次最该做的事
 
-1. 启动新构建的 `build\portable\cmdc-proxy.exe`（或 `build\setup\cmdc-proxy.exe`），在桌面窗口手检「数据统计」与「模型配置」的视觉布局、模型 ID 一键复制以及「拉取模型列表」多选浮窗（更新缓存、搜索筛选、默认不放行加入）。
+1. 启动新构建的 `build\portable\cmdc-proxy.exe`（或 `build\setup\cmdc-proxy.exe`），在桌面窗口手检首页（缓存读取、30 天热力图、24h/7d 折线图及悬停提示）、「数据统计」与「模型配置」的视觉布局。
 2. 如需同步更新本地 `visualize` 分支并合入主分支，可按逻辑整理提交后执行合并。
