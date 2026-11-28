@@ -16,19 +16,21 @@ const EventsFileName = "usage_events.jsonl"
 
 // Event 记录单次经过网关的 AI 请求指标（不区分、不存储账号维度）。
 type Event struct {
-	Timestamp       time.Time `json:"timestamp"`
-	Model           string    `json:"model"`
-	WorkingDir      string    `json:"working_dir"`
-	Project         string    `json:"project"`
-	Stream          bool      `json:"stream"`
-	Status          int       `json:"status"`
-	Success         bool      `json:"success"`
-	DurationMs      int64     `json:"duration_ms"`
-	InputTokens     int64     `json:"input_tokens"`
-	OutputTokens    int64     `json:"output_tokens"`
-	CacheReadTokens int64     `json:"cache_read_tokens"`
-	ToolCalls       int       `json:"tool_calls"`
-	Error           string    `json:"error,omitempty"`
+	Timestamp        time.Time `json:"timestamp"`
+	Model            string    `json:"model"`
+	WorkingDir       string    `json:"working_dir"`
+	Project          string    `json:"project"`
+	Stream           bool      `json:"stream"`
+	Status           int       `json:"status"`
+	Success          bool      `json:"success"`
+	DurationMs       int64     `json:"duration_ms"`
+	InputTokens      int64     `json:"input_tokens"`
+	OutputTokens     int64     `json:"output_tokens"`
+	CacheReadTokens  int64     `json:"cache_read_tokens"`
+	CacheWriteTokens int64     `json:"cache_write_tokens,omitempty"`
+	ReasoningTokens  int64     `json:"reasoning_tokens,omitempty"`
+	ToolCalls        int       `json:"tool_calls"`
+	Error            string    `json:"error,omitempty"`
 }
 
 // Store 线程安全地管理历史与实时请求事件，并以追加方式落盘到 JSONL 文件。
@@ -187,6 +189,12 @@ func normalizeEvent(ev *Event) {
 	}
 	if ev.CacheReadTokens < 0 {
 		ev.CacheReadTokens = 0
+	}
+	if ev.CacheWriteTokens < 0 {
+		ev.CacheWriteTokens = 0
+	}
+	if ev.ReasoningTokens < 0 {
+		ev.ReasoningTokens = 0
 	}
 	if len(ev.Error) > 160 {
 		ev.Error = strings.TrimSpace(ev.Error[:160])

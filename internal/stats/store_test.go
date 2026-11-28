@@ -166,3 +166,136 @@ func TestAggregateRangesModelsProjectsAndHealth(t *testing.T) {
 		t.Fatalf("expected all 3 project options preserved during filter, got %d", len(alphaOnly.ProjectOptions))
 	}
 }
+
+func TestAggregateOverview24h7dAndHeatmap(t *testing.T) {
+	now := time.Date(2026, 11, 28, 9, 30, 0, 0, time.Local)
+	events := []Event{
+		{
+			Timestamp:       now.Add(-2 * time.Hour), // 07:30 today
+			Model:           "deepseek/deepseek-v4.1-flash",
+			Success:         true,
+			InputTokens:     400,
+			OutputTokens:    100,
+			CacheReadTokens: 600,
+		},
+		{
+			Timestamp:       now.Add(-20 * time.Hour), // 13:30 yesterday (within 24h!)
+			Model:           "xiaomi/mimo-v2.6-flash",
+			Success:         false,
+			InputTokens:     100,
+			OutputTokens:    0,
+			CacheReadTokens: 0,
+		},
+		{
+			Timestamp:       now.AddDate(0, 0, -4), // 4 days ago (within 7d, outside 24h)
+			Model:           "deepseek/deepseek-v4.1-flash",
+			Success:         true,
+			InputTokens:     500,
+			OutputTokens:    200,
+			CacheReadTokens: 500,
+		},
+		{
+			Timestamp:       now.AddDate(0, 0, -20), // 20 days ago (within 30d heatmap, outside 7d)
+			Model:           "deepseek/deepseek-v4.1-flash",
+			Success:         true,
+			InputTokens:     1000,
+			OutputTokens:    300,
+			CacheReadTokens: 200,
+		},
+		{
+			Timestamp:    now.AddDate(0, 0, -35), // outside 30d
+			Model:        "deepseek/deepseek-v4.1-flash",
+			Success:      true,
+			InputTokens:  9999,
+			OutputTokens: 9999,
+		},
+	}
+
+	ov24 := AggregateOverview(events, Overview24Hours, now)
+	if ov24.Requests != 2 || ov24.SuccessRequests != 1 || ov24.FailedRequests != 1 {
+		t.Fatalf("unexpected 24h requests: %+v", ov24)
+	}
+	if ov24.InputTokens != 500 || ov24.OutputTokens != 100 || ov24.TotalTokens != 600 || ov24.CacheReadTokens != 600 {
+		t.Fatalf("unexpected 24h tokens: %+v", ov24)
+	}
+	// cache hit rate: 600 / (500 + 600) = 0.5454...
+	if ov24.CacheHitRate < 0.54 || ov24.CacheHitRate > 0.55 {
+		t.Fatalf("unexpected 24h cache hit rate: %v", ov24.CacheHitRate)
+	}
+	if len(ov24.Trend) != 24 || ov24.Trend[23].Label != "09:00" || ov24.Trend[21].TotalTokens != 500 {
+		t.Fatalf("unexpected 24h trend buckets: len=%d last=%+v h07=%+v", len(ov24.Trend), ov24.Trend[23], ov24.Trend[21])
+	}
+	if len(ov24.Heatmap) != 30 {
+		t.Fatalf("expected 30 heatmap days, got %d", len(ov24.Heatmap))
+	}
+	// 30d total = 500 + 100 + 700 + 1300 = 2600, max = 1300 (from -20d)
+	if ov24.HeatmapTotalTokens != 2600 || ov24.HeatmapMaxTokens != 1300 {
+		t.Fatalf("unexpected 30d heatmap totals: total=%d max=%d", ov24.HeatmapTotalTokens, ov24.HeatmapMaxTokens)
+	}
+
+	ov7 := AggregateOverview(events, Overview7Days, now)
+	if ov7.Requests != 3 || ov7.InputTokens != 1000 || ov7.OutputTokens != 300 || ov7.CacheReadTokens != 1100 {
+		t.Fatalf("unexpected 7d summary: %+v", ov7)
+	}
+	if len(ov7.Trend) != 7 || ov7.Trend[6].Label != "11-28" || ov7.Trend[6].TotalTokens != 500 {
+		t.Fatalf("unexpected 7d trend buckets: len=%d today=%+v", len(ov7.Trend), ov7.Trend[6])
+	}
+}
+
+func TestAggregateTokenBreakdownTopRequestsAndLegacyCompat(t *testing.T) {
+	now := time.Date(2026, 11, 28, 10, 0, 0, 0, time.Local)
+	events := []Event{
+		{
+			// 高缓存读取、低净消耗（总上下文更大）
+			Timestamp:       now.Add(-2 * time.Hour),
+			Model:           "deepseek/deepseek-v4.1-flash",
+			WorkingDir:      `D:\Work\alpha`,
+			Project:         "alpha",
+			Success:         true,
+			DurationMs:      300,
+			InputTokens:     500,
+			OutputTokens:    200,
+			CacheReadTokens: 8000,
+			ToolCalls:       1,
+		},
+		{
+			// 含缓存写入与思考输出（净消耗更大）
+			Timestamp:        now.Add(-1 * time.Hour),
+			Model:            "xiaomi/mimo-v2.6-pro",
+			WorkingDir:       `D:\Work\beta`,
+			Project:          "beta",
+			Success:          true,
+			DurationMs:       900,
+			InputTokens:      1200,
+			CacheWriteTokens: 1500,
+			CacheReadTokens:  300,
+			OutputTokens:     1000,
+			ReasoningTokens:  600,
+			ToolCalls:        4,
+		},
+	}
+
+	netSum := Aggregate(events, Filter{Range: RangeToday, TopSort: TopSortNetTokens, Now: now})
+	if netSum.TextOutputTokens != 600 || netSum.ReasoningTokens != 600 || netSum.CacheWriteTokens != 1500 {
+		t.Fatalf("unexpected output/write breakdown: text=%d reason=%d write=%d",
+			netSum.TextOutputTokens, netSum.ReasoningTokens, netSum.CacheWriteTokens)
+	}
+	// total context = (500+1200) + 1500 + (8000+300) = 11500; output = 1200 -> ratio = 11500/1200
+	if netSum.TotalContextTokens != 11500 || netSum.TotalTokens != 4400 {
+		t.Fatalf("unexpected totals: ctx=%d net=%d", netSum.TotalContextTokens, netSum.TotalTokens)
+	}
+	if netSum.InputOutputRatio < 9.5 || netSum.InputOutputRatio > 9.7 {
+		t.Fatalf("unexpected input/output ratio: %v", netSum.InputOutputRatio)
+	}
+	if len(netSum.TopRequests) != 2 || netSum.TopRequests[0].Model != "xiaomi/mimo-v2.6-pro" {
+		t.Fatalf("expected mimo first in TopSortNetTokens, got %+v", netSum.TopRequests)
+	}
+
+	ctxSum := Aggregate(events, Filter{Range: RangeToday, TopSort: TopSortTotalContext, Now: now})
+	if len(ctxSum.TopRequests) != 2 || ctxSum.TopRequests[0].Model != "deepseek/deepseek-v4.1-flash" {
+		t.Fatalf("expected deepseek first in TopSortTotalContext, got %+v", ctxSum.TopRequests)
+	}
+	if netSum.Models[0].CacheHitRate < 0.09 {
+		t.Fatalf("expected per-model cache hit rate populated, got %+v", netSum.Models)
+	}
+}
