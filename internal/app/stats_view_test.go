@@ -15,6 +15,7 @@ import (
 	"cmdc-proxy/internal/accounts"
 	"cmdc-proxy/internal/cc"
 	"cmdc-proxy/internal/config"
+	"cmdc-proxy/internal/logging"
 	"cmdc-proxy/internal/models"
 	"cmdc-proxy/internal/proxy"
 	"cmdc-proxy/internal/stats"
@@ -31,6 +32,10 @@ func newTestGatewayApp(t *testing.T, withEvents bool) *GatewayApp {
 	st, err := stats.NewStore(dir)
 	if err != nil {
 		t.Fatalf("stats.NewStore: %v", err)
+	}
+	ls, err := logging.NewStore("")
+	if err != nil {
+		t.Fatalf("logging.NewStore: %v", err)
 	}
 	if withEvents {
 		now := time.Now()
@@ -75,6 +80,7 @@ func newTestGatewayApp(t *testing.T, withEvents bool) *GatewayApp {
 		client:       cc.NewClient(cfg.CommandCodeVersion),
 		catalog:      catalog,
 		statsStore:   st,
+		logStore:     ls,
 		cfg:          cfg,
 		quotas:       make(map[string]cc.QuotaInfo),
 		quotaLoading: make(map[string]bool),
@@ -84,6 +90,7 @@ func newTestGatewayApp(t *testing.T, withEvents bool) *GatewayApp {
 	}
 	app.srv = proxy.NewServer(store, app.client, catalog, cfg, nil)
 	app.srv.SetStatsStore(st)
+	app.srv.SetLogStore(ls)
 	return app
 }
 
@@ -693,8 +700,8 @@ func TestHeaderAlignmentAccountBadgeStatusBarAndTabScopedNotices(t *testing.T) {
 	if _, ok := tt.Find(copyNotice); !ok {
 		t.Fatalf("expected %q on current tab", copyNotice)
 	}
-	if err := tt.Click("请求日志"); err != nil {
-		t.Fatalf("switch to 请求日志: %v", err)
+	if err := tt.Click("运行日志"); err != nil {
+		t.Fatalf("switch to 运行日志: %v", err)
 	}
 	if _, ok := tt.Find(copyNotice); ok {
 		t.Fatal("copy address notice should clear on tab switch")
@@ -702,12 +709,12 @@ func TestHeaderAlignmentAccountBadgeStatusBarAndTabScopedNotices(t *testing.T) {
 
 	// 7. 滚动容器右移出卡片外侧留白，工具栏右侧按钮与顶部「停止代理」右边界对齐
 	stopR, okStop := tt.Find("停止代理")
-	clearLogR, okLog := tt.Find("清空日志")
+	clearLogR, okLog := tt.Find("清空全部")
 	if !okStop || !okLog {
-		t.Fatalf("expected 停止代理 and 清空日志 buttons: stop=%v log=%v", okStop, okLog)
+		t.Fatalf("expected 停止代理 and 清空全部 buttons: stop=%v log=%v", okStop, okLog)
 	}
 	if math.Abs(float64((stopR.X+stopR.W)-(clearLogR.X+clearLogR.W))) > 2 {
-		t.Fatalf("expected 清空日志 right edge aligned with 停止代理: stop=%+v log=%+v", stopR, clearLogR)
+		t.Fatalf("expected 清空全部 right edge aligned with 停止代理: stop=%+v log=%+v", stopR, clearLogR)
 	}
 	if err := tt.Click("数据统计"); err != nil {
 		t.Fatalf("switch to 数据统计: %v", err)

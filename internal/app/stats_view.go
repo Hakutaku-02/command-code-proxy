@@ -8,6 +8,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
+	"cmdc-proxy/internal/logging"
 	"cmdc-proxy/internal/stats"
 )
 
@@ -108,9 +109,11 @@ func (a *GatewayApp) viewStatsToolbar(c *ui.Context, t *ui.Theme, summary stats.
 					if a.statsStore != nil {
 						if err := a.statsStore.Clear(); err != nil {
 							a.setTabNotice(tabStats, "清空统计失败: "+err.Error(), true)
+							a.logAction(logging.LevelError, "stats.clear", "清空历史统计失败", "", nil, err.Error())
 						} else {
 							a.statsProjectDir = ""
 							a.setTabNotice(tabStats, "已清空全部历史统计数据", false)
+							a.logAction(logging.LevelWarn, "stats.clear", "清空全部历史统计数据", "", nil, "")
 						}
 					}
 				}

@@ -3,10 +3,12 @@ package app
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/egoist/mygo/ui"
 
+	"cmdc-proxy/internal/logging"
 	"cmdc-proxy/internal/models"
 )
 
@@ -50,6 +52,13 @@ func (a *GatewayApp) refreshModelCacheAsync() {
 			a.pickerErr = ""
 		}
 		a.mu.Unlock()
+		if err != nil {
+			a.logAction(logging.LevelError, "model.cache_refresh", "刷新官网模型缓存失败", "", nil, err.Error())
+		} else {
+			a.logAction(logging.LevelInfo, "model.cache_refresh", "刷新官网模型缓存", "", map[string]string{
+				"count": strconv.Itoa(len(cache.Models)),
+			}, "")
+		}
 		if a.win != nil {
 			a.win.Invalidate()
 		}
@@ -237,11 +246,17 @@ func (a *GatewayApp) viewModelPickerFooter(c *ui.Context, t *ui.Theme, cached []
 			added, err := a.catalog.AddModelsFromCache(selectedList)
 			if err != nil {
 				a.setTabNotice(tabModels, "添加模型失败: "+err.Error(), true)
+				a.logAction(logging.LevelError, "model.add", "从缓存添加模型失败", "", map[string]string{
+					"count": strconv.Itoa(len(selectedList)),
+				}, err.Error())
 				return
 			}
 			a.showModelPicker = false
 			a.pickerSelected = nil
 			a.setTabNotice(tabModels, fmt.Sprintf("已添加 %d 款模型（默认不放行）", added), false)
+			a.logAction(logging.LevelInfo, "model.add", "从缓存添加模型", "", map[string]string{
+				"count": strconv.Itoa(added),
+			}, "")
 		}
 	})
 }

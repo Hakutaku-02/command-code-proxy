@@ -22,6 +22,7 @@ import (
 	"cmdc-proxy/internal/accounts"
 	"cmdc-proxy/internal/cc"
 	"cmdc-proxy/internal/config"
+	"cmdc-proxy/internal/logging"
 	"cmdc-proxy/internal/models"
 	"cmdc-proxy/internal/proxy"
 	"cmdc-proxy/internal/stats"
@@ -47,6 +48,7 @@ type GatewayApp struct {
 	client     *cc.Client
 	catalog    *models.Manager
 	statsStore *stats.Store
+	logStore   *logging.Store
 	srv        *proxy.Server
 
 	win      *mygo.Window
@@ -82,7 +84,7 @@ type GatewayApp struct {
 	manualName        string
 	manualAPIKey      string
 
-	// 数据可视化页状态与聚合结果缓存（仅主线程 view() 读写）。
+	// 数据可视化与日志页状态（仅主线程 view() 读写）。
 	overviewRangeIdx  int
 	cachedOverviewVer uint64
 	cachedOverviewKey string
@@ -97,6 +99,8 @@ type GatewayApp struct {
 	cachedStatsVer    uint64
 	cachedStatsKey    string
 	cachedSummary     stats.Summary
+
+	logFilterIdx int
 
 	// 测试可注入的剪贴板写入钩子；为空时使用系统原生剪贴板。
 	clipboardWriter func(string)
@@ -136,8 +140,25 @@ func Run() error {
 	}
 	statsStore, err := stats.NewStore(cfgDir)
 	if err != nil {
-		log.Printf("加载历史统计失败，将从空统计起步: %v", err)
+		msg := fmt.Sprintf("加载历史统计失败，将从空统计起步: %v", err)
+		log.Print(msg)
+		bootWarnings = append(bootWarnings, msg)
 		statsStore, _ = stats.NewStore("")
+	}
+
+	var logStore *logging.Store
+	if logDir, err := config.ResolveLogDir(); err != nil {
+		msg := fmt.Sprintf("解析日志目录失败，将仅保留内存日志: %v", err)
+		log.Print(msg)
+		bootWarnings = append(bootWarnings, msg)
+		logStore, _ = logging.NewStore("")
+	} else if ls, err := logging.NewStore(logDir); err != nil {
+		msg := fmt.Sprintf("初始化磁盘日志失败 (%s): %v", logDir, err)
+		log.Print(msg)
+		bootWarnings = append(bootWarnings, msg)
+		logStore, _ = logging.NewStore("")
+	} else {
+		logStore = ls
 	}
 
 	app := &GatewayApp{
@@ -146,6 +167,7 @@ func Run() error {
 		client:       client,
 		catalog:      catalog,
 		statsStore:   statsStore,
+		logStore:     logStore,
 		cfg:          cfg,
 		quotas:       make(map[string]cc.QuotaInfo),
 		quotaLoading: make(map[string]bool),
@@ -154,21 +176,17 @@ func Run() error {
 	}
 	app.srv = proxy.NewServer(store, client, catalog, cfg, app.onServiceUpdate)
 	app.srv.SetStatsStore(statsStore)
+	app.srv.SetLogStore(logStore)
 	if statsStore != nil {
 		statsStore.SetOnChange(app.onStatsUpdate)
 	}
-	if logDir, err := config.ResolveLogDir(); err != nil {
-		msg := fmt.Sprintf("解析日志目录失败，将仅保留内存日志: %v", err)
-		log.Print(msg)
-		bootWarnings = append(bootWarnings, msg)
-	} else if err := app.srv.EnableFileLogging(logDir); err != nil {
-		msg := fmt.Sprintf("初始化磁盘日志失败 (%s): %v", logDir, err)
-		log.Print(msg)
-		bootWarnings = append(bootWarnings, msg)
+	if logStore != nil {
+		logStore.SetOnChange(app.onLogUpdate)
 	}
 	for _, w := range bootWarnings {
-		app.srv.RecordSystemLog("startup", 500, w)
+		app.logSystem(logging.LevelWarn, "app.startup", w, "", "")
 	}
+	app.logSystem(logging.LevelInfo, "app.startup", "应用初始化完成", fmt.Sprintf("%s:%d", cfg.ListenHost, cfg.Port), "")
 
 	mygo.App.SetName("CMDC Proxy")
 	mygo.App.OnBeforeQuit(func(*mygo.QuitEvent) {
@@ -177,7 +195,10 @@ func Run() error {
 		stopCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		_ = app.srv.Stop(stopCtx)
-		_ = app.srv.CloseLogger()
+		app.logSystem(logging.LevelInfo, "app.quit", "应用退出", "", "")
+		if app.logStore != nil {
+			_ = app.logStore.Close()
+		}
 	})
 	mygo.App.WhenReady(app.ready)
 	return mygo.App.Run()
@@ -226,7 +247,7 @@ func (a *GatewayApp) ready() {
 	if err != nil {
 		msg := fmt.Sprintf("初始化系统托盘失败: %v", err)
 		log.Print(msg)
-		a.srv.RecordSystemLog("tray", 500, msg)
+		a.logSystem(logging.LevelError, "app.tray", "初始化系统托盘失败", "", err.Error())
 	} else {
 		a.tray = tray
 		tray.OnClick(func() {
@@ -266,8 +287,28 @@ func (a *GatewayApp) onStatsUpdate() {
 	}
 }
 
+func (a *GatewayApp) onLogUpdate() {
+	if a.win != nil {
+		a.win.Invalidate()
+	}
+}
+
+func (a *GatewayApp) logAction(level logging.Level, action, message, target string, fields map[string]string, errMsg string) {
+	if a.logStore == nil {
+		return
+	}
+	_ = a.logStore.RecordAction(level, action, message, target, fields, errMsg)
+}
+
+func (a *GatewayApp) logSystem(level logging.Level, action, message, target, errMsg string) {
+	if a.logStore == nil {
+		return
+	}
+	_ = a.logStore.RecordSystem(level, action, message, target, errMsg)
+}
+
 func (a *GatewayApp) syncTrayLabel() {
-	stats, _ := a.srv.Snapshot()
+	stats := a.srv.Snapshot()
 	if a.toggleMI != nil {
 		if stats.Running {
 			a.toggleMI.SetLabel("停止代理")
@@ -352,9 +393,11 @@ func (a *GatewayApp) currentProxyErr() string {
 func (a *GatewayApp) startProxy() {
 	if err := a.srv.Start(); err != nil {
 		a.setProxyErr("启动代理失败: " + err.Error())
+		a.logAction(logging.LevelError, "proxy.start", "启动代理失败", a.baseURL(), nil, err.Error())
 		return
 	}
 	a.setProxyErr("")
+	a.logAction(logging.LevelInfo, "proxy.start", "启动本地代理", a.baseURL(), nil, "")
 }
 
 func (a *GatewayApp) stopProxy() {
@@ -362,13 +405,15 @@ func (a *GatewayApp) stopProxy() {
 	defer cancel()
 	if err := a.srv.Stop(ctx); err != nil {
 		a.setProxyErr("停止代理出错: " + err.Error())
+		a.logAction(logging.LevelError, "proxy.stop", "停止代理失败", "", nil, err.Error())
 		return
 	}
 	a.setProxyErr("")
+	a.logAction(logging.LevelInfo, "proxy.stop", "停止本地代理", "", nil, "")
 }
 
 func (a *GatewayApp) toggleProxy() {
-	stats, _ := a.srv.Snapshot()
+	stats := a.srv.Snapshot()
 	if stats.Running {
 		a.stopProxy()
 	} else {
@@ -393,22 +438,26 @@ func (a *GatewayApp) applyNetworkConfig() {
 	cfg := a.cfg
 	a.mu.Unlock()
 
+	target := fmt.Sprintf("%s:%d", host, port)
 	if err := config.Save(a.configDir, cfg); err != nil {
 		a.setTabNotice(tabOverview, "保存配置失败: "+err.Error(), true)
+		a.logAction(logging.LevelError, "config.network", "保存网络配置失败", target, nil, err.Error())
 		return
 	}
 	a.srv.UpdateConfig(cfg)
 
-	stats, _ := a.srv.Snapshot()
+	stats := a.srv.Snapshot()
 	if stats.Running {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		_ = a.srv.Stop(cancelCtxWrap(ctx, cancel))
 		a.startProxy()
+		a.logAction(logging.LevelInfo, "config.network", "保存网络配置", target, map[string]string{"restarted": "true"}, "")
 		if a.currentProxyErr() == "" {
 			a.setTabNotice(tabOverview, "网络设置已保存并重启代理", false)
 		}
 		return
 	}
+	a.logAction(logging.LevelInfo, "config.network", "保存网络配置", target, map[string]string{"restarted": "false"}, "")
 	a.setTabNotice(tabOverview, "网络设置已保存", false)
 }
 
@@ -420,15 +469,18 @@ func cancelCtxWrap(ctx context.Context, cancel context.CancelFunc) context.Conte
 	return ctx
 }
 
-func (a *GatewayApp) saveConfigField() {
+func (a *GatewayApp) saveConfigField(optionKey string, enabled bool) {
 	a.mu.RLock()
 	cfg := a.cfg
 	a.mu.RUnlock()
+	fields := map[string]string{"enabled": strconv.FormatBool(enabled)}
 	if err := config.Save(a.configDir, cfg); err != nil {
 		a.setTabNotice(tabOverview, "保存配置失败: "+err.Error(), true)
+		a.logAction(logging.LevelError, "config.option", "保存开关配置失败", optionKey, fields, err.Error())
 		return
 	}
 	a.srv.UpdateConfig(cfg)
+	a.logAction(logging.LevelInfo, "config.option", "更新开关配置", optionKey, fields, "")
 }
 
 func (a *GatewayApp) startOAuth() {
@@ -441,6 +493,7 @@ func (a *GatewayApp) startOAuth() {
 	if err != nil {
 		a.mu.Unlock()
 		a.setTabNotice(tabAccounts, "发起 OAuth 登录失败: "+err.Error(), true)
+		a.logAction(logging.LevelError, "account.oauth_start", "发起 OAuth 登录失败", "", nil, err.Error())
 		return
 	}
 	a.oauthSess = sess
@@ -449,8 +502,10 @@ func (a *GatewayApp) startOAuth() {
 
 	if err := mygo.Shell.OpenExternal(sess.AuthURL); err != nil {
 		a.setTabNotice(tabAccounts, "打开浏览器失败，请检查默认浏览器设置: "+err.Error(), true)
+		a.logAction(logging.LevelWarn, "account.oauth_start", "打开浏览器登录页失败", "", nil, err.Error())
 	} else {
 		a.setTabNotice(tabAccounts, "已打开浏览器登录页，请完成授权...", false)
+		a.logAction(logging.LevelInfo, "account.oauth_start", "发起 OAuth 登录", "", nil, "")
 	}
 
 	go func() {
@@ -463,6 +518,7 @@ func (a *GatewayApp) startOAuth() {
 		a.mu.Unlock()
 		if err != nil {
 			a.setTabNotice(tabAccounts, "登录未完成: "+err.Error(), true)
+			a.logAction(logging.LevelWarn, "account.oauth_complete", "OAuth 登录未完成", "", nil, err.Error())
 			return
 		}
 		acc := accounts.Account{
@@ -472,15 +528,20 @@ func (a *GatewayApp) startOAuth() {
 			APIKey:     res.APIKey,
 			BoundToken: res.BoundToken,
 		}
-		if err := a.store.Upsert(acc, true); err != nil {
-			a.setTabNotice(tabAccounts, "保存登录账号失败: "+err.Error(), true)
-			return
-		}
 		name := acc.UserName
 		if name == "" {
 			name = acc.Email
 		}
+		if name == "" {
+			name = acc.UserID
+		}
+		if err := a.store.Upsert(acc, true); err != nil {
+			a.setTabNotice(tabAccounts, "保存登录账号失败: "+err.Error(), true)
+			a.logAction(logging.LevelError, "account.oauth_complete", "保存 OAuth 登录账号失败", name, nil, err.Error())
+			return
+		}
 		a.setTabNotice(tabAccounts, "已添加并启用账号: "+name, false)
+		a.logAction(logging.LevelInfo, "account.oauth_complete", "OAuth 登录成功并启用账号", name, nil, "")
 		a.refreshQuotaAsync(acc)
 	}()
 }
@@ -493,6 +554,7 @@ func (a *GatewayApp) cancelOAuth() {
 	a.mu.Unlock()
 	if sess != nil {
 		sess.Close()
+		a.logAction(logging.LevelWarn, "account.oauth_cancel", "取消 OAuth 登录", "", nil, "")
 	}
 }
 
@@ -524,6 +586,16 @@ func (a *GatewayApp) refreshQuotaAsync(acc accounts.Account) {
 		delete(a.quotaLoading, acc.UserID)
 		a.quotas[acc.UserID] = info
 		a.mu.Unlock()
+		if info.Error != "" {
+			label := acc.UserName
+			if label == "" {
+				label = acc.Email
+			}
+			if label == "" {
+				label = acc.UserID
+			}
+			a.logAction(logging.LevelWarn, "account.quota_fetch", "查询账号配额失败", label, nil, info.Error)
+		}
 		if a.win != nil {
 			a.win.Invalidate()
 		}
@@ -539,7 +611,7 @@ func (a *GatewayApp) refreshAllQuotas() {
 
 func (a *GatewayApp) view(c *ui.Context) {
 	t := c.Theme()
-	stats, logs := a.srv.Snapshot()
+	stats := a.srv.Snapshot()
 	activeID, accList := a.store.Snapshot()
 	var activeAcc accounts.Account
 	for _, item := range accList {
@@ -555,7 +627,7 @@ func (a *GatewayApp) view(c *ui.Context) {
 			a.viewProxyStatusBar(c, t, stats, activeAcc, a.currentProxyErr())
 
 			prevTab := a.tab
-			ui.Tabs(c, &a.tab, "概览与设置", "数据统计", "模型配置", "账号与配额", "请求日志")
+			ui.Tabs(c, &a.tab, "概览与设置", "数据统计", "模型配置", "账号与配额", "运行日志")
 			if a.tab != prevTab {
 				a.clearNotice()
 			}
@@ -583,7 +655,7 @@ func (a *GatewayApp) view(c *ui.Context) {
 		case tabAccounts:
 			a.viewAccountsTab(c, t, activeID, accList)
 		default:
-			a.viewLogsTab(c, t, logs)
+			a.viewLogsTab(c, t)
 		}
 	})
 }
@@ -727,7 +799,7 @@ func (a *GatewayApp) viewOverviewTab(c *ui.Context, t *ui.Theme) {
 								a.mu.Lock()
 								a.cfg.AutoStartProxy = v
 								a.mu.Unlock()
-								a.saveConfigField()
+								a.saveConfigField("auto_start_proxy", v)
 							}
 							ui.Text(c, "启动时自动开启代理").FontSize(12).Shrink(0)
 						})
@@ -737,7 +809,7 @@ func (a *GatewayApp) viewOverviewTab(c *ui.Context, t *ui.Theme) {
 								a.mu.Lock()
 								a.cfg.CloseToTray = v
 								a.mu.Unlock()
-								a.saveConfigField()
+								a.saveConfigField("close_to_tray", v)
 							}
 							ui.Text(c, "关闭窗口最小化到托盘").FontSize(12).Shrink(0)
 						})
@@ -769,8 +841,10 @@ func (a *GatewayApp) viewModelsTab(c *ui.Context, t *ui.Theme) {
 				if ui.Button(c, "回退到上次配置").Disabled(!hasPrev).Clicked() {
 					if err := a.catalog.RestorePrevious(); err != nil {
 						a.setTabNotice(tabModels, "回退失败: "+err.Error(), true)
+						a.logAction(logging.LevelError, "model.restore", "回退模型配置失败", "", nil, err.Error())
 					} else {
 						a.setTabNotice(tabModels, "已恢复为上一次保存的模型配置", false)
+						a.logAction(logging.LevelInfo, "model.restore", "回退到上次模型配置", "", nil, "")
 					}
 				}
 			})
@@ -858,13 +932,21 @@ func (a *GatewayApp) viewModelsTab(c *ui.Context, t *ui.Theme) {
 				updated, err := a.catalog.SetManyEnabled(selectedIDs, nextEnabled)
 				if err != nil {
 					a.setTabNotice(tabModels, "批量更新放行状态失败: "+err.Error(), true)
+					a.logAction(logging.LevelError, "model.batch_toggle", "批量更新模型放行状态失败", "", map[string]string{
+						"count":   strconv.Itoa(len(selectedIDs)),
+						"enabled": strconv.FormatBool(nextEnabled),
+					}, err.Error())
 				} else {
 					a.modelSelected = make(map[string]bool)
+					msg := fmt.Sprintf("已批量禁用 %d 款模型", updated)
 					if nextEnabled {
-						a.setTabNotice(tabModels, fmt.Sprintf("已批量放行 %d 款模型", updated), false)
-					} else {
-						a.setTabNotice(tabModels, fmt.Sprintf("已批量禁用 %d 款模型", updated), false)
+						msg = fmt.Sprintf("已批量放行 %d 款模型", updated)
 					}
+					a.setTabNotice(tabModels, msg, false)
+					a.logAction(logging.LevelInfo, "model.batch_toggle", msg, "", map[string]string{
+						"count":   strconv.Itoa(updated),
+						"enabled": strconv.FormatBool(nextEnabled),
+					}, "")
 				}
 			}
 
@@ -876,9 +958,15 @@ func (a *GatewayApp) viewModelsTab(c *ui.Context, t *ui.Theme) {
 				removed, err := a.catalog.RemoveMany(selectedIDs)
 				if err != nil {
 					a.setTabNotice(tabModels, "批量删除失败: "+err.Error(), true)
+					a.logAction(logging.LevelError, "model.batch_remove", "批量移除模型失败", "", map[string]string{
+						"count": strconv.Itoa(len(selectedIDs)),
+					}, err.Error())
 				} else {
 					a.modelSelected = make(map[string]bool)
 					a.setTabNotice(tabModels, fmt.Sprintf("已批量移除 %d 款模型", removed), false)
+					a.logAction(logging.LevelInfo, "model.batch_remove", "批量移除模型", "", map[string]string{
+						"count": strconv.Itoa(removed),
+					}, "")
 				}
 			}
 		})
@@ -921,6 +1009,9 @@ func (a *GatewayApp) viewModelsTab(c *ui.Context, t *ui.Theme) {
 						if allowSwitchControl(c, t, "msw-"+item.ID, &enabled) {
 							if err := a.catalog.SetEnabled(item.ID, enabled); err != nil {
 								a.setTabNotice(tabModels, "保存放行状态失败: "+err.Error(), true)
+								a.logAction(logging.LevelError, "model.toggle", "更新模型放行状态失败", item.ID, map[string]string{"enabled": strconv.FormatBool(enabled)}, err.Error())
+							} else {
+								a.logAction(logging.LevelInfo, "model.toggle", "更新模型放行状态", item.ID, map[string]string{"enabled": strconv.FormatBool(enabled)}, "")
 							}
 						}
 					})
@@ -1047,13 +1138,19 @@ func (a *GatewayApp) viewAccountsTab(c *ui.Context, t *ui.Theme, activeID string
 							UserName: strings.TrimSpace(a.manualName),
 							APIKey:   strings.TrimSpace(a.manualAPIKey),
 						}
+						targetName := acc.UserName
+						if targetName == "" {
+							targetName = "未命名账号"
+						}
 						if err := a.store.Upsert(acc, true); err != nil {
 							a.setTabNotice(tabAccounts, "添加失败: "+err.Error(), true)
+							a.logAction(logging.LevelError, "account.import", "手动导入账号失败", targetName, nil, err.Error())
 						} else {
 							a.manualName = ""
 							a.manualAPIKey = ""
 							a.showManualAccount = false
 							a.setTabNotice(tabAccounts, "已添加并切换至新账号", false)
+							a.logAction(logging.LevelInfo, "account.import", "手动导入并启用账号", targetName, nil, "")
 							a.refreshAllQuotas()
 						}
 					}
@@ -1100,8 +1197,10 @@ func (a *GatewayApp) viewAccountsTab(c *ui.Context, t *ui.Theme, activeID string
 								if ui.PrimaryButton(c.Key("use-"+acc.UserID), "设为当前").Height(24).Padding(0, 10).FontSize(12).Clicked() {
 									if err := a.store.SetActive(acc.UserID); err != nil {
 										a.setTabNotice(tabAccounts, "切换失败: "+err.Error(), true)
+										a.logAction(logging.LevelError, "account.switch", "切换当前账号失败", title, nil, err.Error())
 									} else {
 										a.setTabNotice(tabAccounts, "已切换当前账号为 "+title, false)
+										a.logAction(logging.LevelInfo, "account.switch", "切换当前账号", title, nil, "")
 										a.syncTrayLabel()
 									}
 								}
@@ -1110,9 +1209,14 @@ func (a *GatewayApp) viewAccountsTab(c *ui.Context, t *ui.Theme, activeID string
 								a.refreshQuotaAsync(acc)
 							}
 							if ui.Button(c.Key("del-"+acc.UserID), "删除").Height(24).Padding(0, 10).FontSize(12).Clicked() {
-								_ = a.store.Remove(acc.UserID)
-								a.setTabNotice(tabAccounts, "已移除账号 "+title, false)
-								a.syncTrayLabel()
+								if err := a.store.Remove(acc.UserID); err != nil {
+									a.setTabNotice(tabAccounts, "移除失败: "+err.Error(), true)
+									a.logAction(logging.LevelError, "account.remove", "移除账号失败", title, nil, err.Error())
+								} else {
+									a.setTabNotice(tabAccounts, "已移除账号 "+title, false)
+									a.logAction(logging.LevelInfo, "account.remove", "移除账号", title, nil, "")
+									a.syncTrayLabel()
+								}
 							}
 						})
 
@@ -1249,71 +1353,6 @@ func quotaMiniColumn(c *ui.Context, t *ui.Theme, label, metric, barKey string, r
 		ui.Progress(c.Key(barKey), ratio).Height(6)
 		ui.Text(c, subText).FontSize(11).TextColor(subCol)
 	})
-}
-
-func (a *GatewayApp) viewLogsTab(c *ui.Context, t *ui.Theme, logs []proxy.LogEntry) {
-	ui.Column(c).Grow(1).Gap(10).Children(func() {
-		ui.Row(c).Padding(0, scrollTrackGutter, 0, 0).AlignItems(ui.Center).Children(func() {
-			ui.Textf(c, "最近 %d 条记录", len(logs)).FontSize(13).TextColor(t.TextMuted)
-			ui.Spacer(c)
-			if ui.Button(c, "清空日志").Disabled(len(logs) == 0).Clicked() {
-				a.srv.ClearLogs()
-			}
-		})
-
-		if len(logs) == 0 {
-			ui.Column(c).Grow(1).Center().Padding(0, scrollTrackGutter, 0, 0).Children(func() {
-				ui.Text(c, "暂无请求日志").FontSize(14).TextColor(t.TextMuted)
-			})
-			return
-		}
-
-		ui.Scroll(c.Key("log-scroll")).Grow(1).Children(func() {
-			ui.Column(c).Gap(6).Padding(0, scrollTrackGutter, 6, 0).Children(func() {
-				for idx, entry := range logs {
-					col := t.Text
-					if entry.Error != "" || entry.Status >= 400 {
-						col = t.Danger
-					}
-					line := fmt.Sprintf("[%s] %s %s  |  %s  |  %d (%dms)  |  in:%d out:%d",
-						entry.Timestamp.Format("15:04:05"),
-						entry.Method,
-						entry.Path,
-						entry.Model,
-						entry.Status,
-						entry.DurationMs,
-						entry.InputTokens,
-						entry.OutputTokens,
-					)
-					if entry.CacheReadTokens > 0 {
-						line += fmt.Sprintf(" cached:%d", entry.CacheReadTokens)
-					}
-					if entry.RequestBytes > 0 {
-						line += "  |  req:" + formatByteSize(entry.RequestBytes)
-					}
-					if entry.Error != "" {
-						line += "  |  " + entry.Error
-					}
-					ui.Text(c.Key(fmt.Sprintf("log-%d", idx)), line).FontSize(12).TextColor(col)
-				}
-			})
-		})
-	})
-}
-
-func formatByteSize(n int64) string {
-	const (
-		kb = 1024
-		mb = 1024 * kb
-	)
-	switch {
-	case n >= mb:
-		return fmt.Sprintf("%.1fMB", float64(n)/float64(mb))
-	case n >= kb:
-		return fmt.Sprintf("%.1fKB", float64(n)/float64(kb))
-	default:
-		return fmt.Sprintf("%dB", n)
-	}
 }
 
 func formatResetCountdown(resetAtMs int64) string {
