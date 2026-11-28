@@ -17,11 +17,10 @@ var ErrModelNotAllowed = errors.New("请求的模型未在网关放行列表中"
 
 // UpstreamUsage 表示 Command Code /alpha/generate 返回的 token 计数。
 type UpstreamUsage struct {
-	InputTokens      int64
-	OutputTokens     int64
-	CacheReadTokens  int64
-	CacheWriteTokens int64
-	ReasoningTokens  int64
+	InputTokens     int64
+	OutputTokens    int64
+	CacheReadTokens int64
+	ReasoningTokens int64
 }
 
 // UpstreamToolCall 表示上游返回的单个工具调用。
@@ -493,14 +492,6 @@ func parseSingleLine(line string) (UpstreamEvent, bool) {
 			Type:     "tool-call",
 			ToolCall: &UpstreamToolCall{ID: id, Name: name, Args: argsJSON},
 		}, true
-	case "cache-write-tokens":
-		if w := numField(obj, "tokens", "cacheWriteTokens", "cache_write_tokens", "count"); w > 0 {
-			return UpstreamEvent{
-				Type:  "cache-write-tokens",
-				Usage: UpstreamUsage{CacheWriteTokens: w},
-			}, true
-		}
-		return UpstreamEvent{}, false
 	case "tool-input-start", "tool-input-delta", "tool-input-end",
 		"text-start", "text-end",
 		"reasoning-start", "reasoning-end",
@@ -564,19 +555,11 @@ func extractUsage(obj map[string]any) UpstreamUsage {
 	u.InputTokens = numField(usageMap, "inputTokens", "prompt_tokens", "input_tokens")
 	u.OutputTokens = numField(usageMap, "outputTokens", "completion_tokens", "output_tokens")
 	u.CacheReadTokens = numField(usageMap, "cacheReadTokens", "cachedInputTokens", "cache_read_input_tokens", "cache_read_tokens", "prompt_cache_hit_tokens", "cached_tokens")
-	u.CacheWriteTokens = numField(usageMap, "cacheWriteTokens", "cacheCreationInputTokens", "cache_creation_input_tokens", "cache_write_tokens")
 	u.ReasoningTokens = numField(usageMap, "reasoningTokens", "reasoning_tokens", "thinkingTokens", "thinking_tokens")
 	for _, detKey := range []string{"inputTokenDetails", "prompt_tokens_details"} {
-		if det, ok := usageMap[detKey].(map[string]any); ok {
-			if u.CacheReadTokens == 0 {
-				if c := numField(det, "cacheReadTokens", "cachedTokens", "cached_tokens", "cache_read_tokens"); c > 0 {
-					u.CacheReadTokens = c
-				}
-			}
-			if u.CacheWriteTokens == 0 {
-				if cw := numField(det, "cacheWriteTokens", "cache_write_tokens", "cacheCreationTokens", "cache_creation_tokens"); cw > 0 {
-					u.CacheWriteTokens = cw
-				}
+		if det, ok := usageMap[detKey].(map[string]any); ok && u.CacheReadTokens == 0 {
+			if c := numField(det, "cacheReadTokens", "cachedTokens", "cached_tokens", "cache_read_tokens"); c > 0 {
+				u.CacheReadTokens = c
 			}
 		}
 	}

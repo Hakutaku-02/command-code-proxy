@@ -348,8 +348,7 @@ func TestStatsStoreRecordsGatewayRequests(t *testing.T) {
 			return
 		}
 		_, _ = io.WriteString(w,
-			"{\"type\":\"cache-write-tokens\",\"tokens\":12}\n"+
-				"{\"type\":\"tool-call\",\"toolCallId\":\"c1\",\"toolName\":\"bash\",\"input\":{\"cmd\":\"ls\"}}\n"+
+			"{\"type\":\"tool-call\",\"toolCallId\":\"c1\",\"toolName\":\"bash\",\"input\":{\"cmd\":\"ls\"}}\n"+
 				"{\"type\":\"finish\",\"finishReason\":\"tool-calls\",\"totalUsage\":{\"inputTokens\":30,\"outputTokens\":15,\"inputTokenDetails\":{\"cacheReadTokens\":10},\"outputTokenDetails\":{\"reasoningTokens\":6}}}\n")
 	})
 	defer cleanup()
@@ -386,7 +385,7 @@ func TestStatsStoreRecordsGatewayRequests(t *testing.T) {
 		t.Fatalf("expected 2 recorded events, got %d", len(events))
 	}
 	ev0 := events[0]
-	if !ev0.Success || !ev0.Stream || ev0.Project != "my-agent" || ev0.ToolCalls != 1 || ev0.InputTokens != 30 || ev0.OutputTokens != 15 || ev0.CacheReadTokens != 10 || ev0.CacheWriteTokens != 12 || ev0.ReasoningTokens != 6 {
+	if !ev0.Success || !ev0.Stream || ev0.Project != "my-agent" || ev0.ToolCalls != 1 || ev0.InputTokens != 30 || ev0.OutputTokens != 15 || ev0.CacheReadTokens != 10 || ev0.ReasoningTokens != 6 {
 		t.Fatalf("unexpected first stats event: %+v", ev0)
 	}
 	ev1 := events[1]

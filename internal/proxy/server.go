@@ -33,13 +33,12 @@ type LogEntry struct {
 	Account          string    `json:"account"`
 	Status           int       `json:"status"`
 	DurationMs       int64     `json:"duration_ms"`
-	RequestBytes     int64     `json:"request_bytes,omitempty"`
-	InputTokens      int64     `json:"input_tokens"`
-	OutputTokens     int64     `json:"output_tokens"`
-	CacheReadTokens  int64     `json:"cache_read_tokens,omitempty"`
-	CacheWriteTokens int64     `json:"cache_write_tokens,omitempty"`
-	ReasoningTokens  int64     `json:"reasoning_tokens,omitempty"`
-	Error            string    `json:"error,omitempty"`
+	RequestBytes    int64     `json:"request_bytes,omitempty"`
+	InputTokens     int64     `json:"input_tokens"`
+	OutputTokens    int64     `json:"output_tokens"`
+	CacheReadTokens int64     `json:"cache_read_tokens,omitempty"`
+	ReasoningTokens int64     `json:"reasoning_tokens,omitempty"`
+	Error           string    `json:"error,omitempty"`
 }
 
 // Stats 汇总代理运行期间的全局累计指标。
@@ -311,12 +310,11 @@ func (s *Server) recordChatResult(entry LogEntry, workingDir string, stream bool
 		Status:           entry.Status,
 		Success:          entry.Status >= 200 && entry.Status < 400 && entry.Error == "",
 		DurationMs:       entry.DurationMs,
-		InputTokens:      entry.InputTokens,
-		OutputTokens:     entry.OutputTokens,
-		CacheReadTokens:  entry.CacheReadTokens,
-		CacheWriteTokens: entry.CacheWriteTokens,
-		ReasoningTokens:  entry.ReasoningTokens,
-		ToolCalls:        toolCalls,
+		InputTokens:     entry.InputTokens,
+		OutputTokens:    entry.OutputTokens,
+		CacheReadTokens: entry.CacheReadTokens,
+		ReasoningTokens: entry.ReasoningTokens,
+		ToolCalls:       toolCalls,
 		Error:            entry.Error,
 	})
 }
@@ -541,13 +539,12 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		Account:         accLabel,
 		Status:          status,
 		DurationMs:      time.Since(start).Milliseconds(),
-		RequestBytes:     reqBytes,
-		InputTokens:      usage.InputTokens,
-		OutputTokens:     usage.OutputTokens,
-		CacheReadTokens:  usage.CacheReadTokens,
-		CacheWriteTokens: usage.CacheWriteTokens,
-		ReasoningTokens:  usage.ReasoningTokens,
-		Error:            streamErr,
+		RequestBytes:    reqBytes,
+		InputTokens:     usage.InputTokens,
+		OutputTokens:    usage.OutputTokens,
+		CacheReadTokens: usage.CacheReadTokens,
+		ReasoningTokens: usage.ReasoningTokens,
+		Error:           streamErr,
 	}, nreq.WorkingDir, nreq.Stream, toolCalls)
 }
 
@@ -562,7 +559,6 @@ func (s *Server) relayChatBuffered(w http.ResponseWriter, body io.Reader, model 
 	var textBuf, reasonBuf strings.Builder
 	var toolCalls []UpstreamToolCall
 	var usage UpstreamUsage
-	var seenCacheWrite int64
 	finishReason := "stop"
 	var upstreamErr string
 
@@ -572,9 +568,6 @@ func (s *Server) relayChatBuffered(w http.ResponseWriter, body io.Reader, model 
 			textBuf.WriteString(ev.Text)
 		case "reasoning-delta":
 			reasonBuf.WriteString(ev.Text)
-		case "cache-write-tokens":
-			seenCacheWrite += ev.Usage.CacheWriteTokens
-			usage.CacheWriteTokens = seenCacheWrite
 		case "tool-call":
 			if ev.ToolCall != nil {
 				toolCalls = append(toolCalls, *ev.ToolCall)
@@ -583,7 +576,7 @@ func (s *Server) relayChatBuffered(w http.ResponseWriter, body io.Reader, model 
 			if ev.FinishReason != "" {
 				finishReason = ev.FinishReason
 			}
-			usage = mergeFinishUsage(ev.Usage, seenCacheWrite)
+			usage = ev.Usage
 		case "error":
 			upstreamErr = ev.Error
 		}
@@ -639,13 +632,6 @@ func (s *Server) relayChatBuffered(w http.ResponseWriter, body io.Reader, model 
 	return usage, len(toolCalls), upstreamErr
 }
 
-func mergeFinishUsage(evUsage UpstreamUsage, seenCacheWrite int64) UpstreamUsage {
-	if evUsage.CacheWriteTokens == 0 && seenCacheWrite > 0 {
-		evUsage.CacheWriteTokens = seenCacheWrite
-	}
-	return evUsage
-}
-
 func buildOpenAIUsage(u UpstreamUsage) map[string]any {
 	out := map[string]any{
 		"prompt_tokens":     u.InputTokens,
@@ -683,7 +669,6 @@ func (s *Server) relayChatStream(w http.ResponseWriter, body io.Reader, model st
 	id := fmt.Sprintf("%d", time.Now().UnixNano())
 	created := time.Now().Unix()
 	var usage UpstreamUsage
-	var seenCacheWrite int64
 	var streamErr string
 	toolIdx := 0
 	sentRole := false
@@ -714,9 +699,6 @@ func (s *Server) relayChatStream(w http.ResponseWriter, body io.Reader, model st
 			sendDelta(map[string]any{"content": ev.Text}, "")
 		case "reasoning-delta":
 			sendDelta(map[string]any{"reasoning_content": ev.Text}, "")
-		case "cache-write-tokens":
-			seenCacheWrite += ev.Usage.CacheWriteTokens
-			usage.CacheWriteTokens = seenCacheWrite
 		case "tool-call":
 			if ev.ToolCall != nil {
 				sendDelta(map[string]any{
@@ -735,7 +717,7 @@ func (s *Server) relayChatStream(w http.ResponseWriter, body io.Reader, model st
 				toolIdx++
 			}
 		case "finish", "abort":
-			usage = mergeFinishUsage(ev.Usage, seenCacheWrite)
+			usage = ev.Usage
 			fin := NormalizeFinishReason(ev.FinishReason, toolIdx > 0)
 			emit(map[string]any{
 				"id":      "chatcmpl-" + id,
