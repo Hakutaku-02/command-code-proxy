@@ -469,21 +469,21 @@ func TestOverviewDashboardCacheHeatmapAndRangeToggle(t *testing.T) {
 	}
 
 	tt := ui.NewTester(app.view, 980, 700)
-	// 默认 24 小时视图：含缓存读取卡片、30 天热力图、Token 消耗折线图（800 / 1600 = 50.0%）
-	for _, want := range []string{"缓存读取", "30 天热力图", "Token 消耗折线图", "24h 消耗: 2.00K Tokens", "命中率约 50.0%"} {
+	// 默认 24 小时视图：净消耗（(1500-800)+400 + 100 = 1.20K）与统计页口径统一；缓存命中率 800 / 1600 = 50.0%
+	for _, want := range []string{"缓存读取", "30 天热力图", "Token 消耗折线图", "24h 消耗: 1.20K Tokens", "命中率约 50.0%"} {
 		if _, ok := tt.Find(want); !ok {
 			t.Fatalf("expected %q on overview tab (24h)", want)
 		}
 	}
 
-	// 切换至 7 天视图：顶部卡片与折线图同步联动变化（3800 / 6600 = 57.6%）
+	// 切换至 7 天视图：顶部卡片与折线图同步联动变化（净消耗 1200 + (5000-3000+500) = 3.70K；命中率 3800 / 6600 = 57.6%）
 	if err := tt.Click("7天"); err != nil {
 		t.Fatalf("click 7天: %v", err)
 	}
 	if app.overviewRangeIdx != int(stats.Overview7Days) {
 		t.Fatalf("expected overviewRangeIdx=%d, got %d", stats.Overview7Days, app.overviewRangeIdx)
 	}
-	for _, want := range []string{"7d 消耗: 7.50K Tokens", "命中率约 57.6%", "总量 7.50K"} {
+	for _, want := range []string{"7d 消耗: 3.70K Tokens", "命中率约 57.6%", "总量 3.70K"} {
 		if _, ok := tt.Find(want); !ok {
 			t.Fatalf("expected %q on overview tab (7d)", want)
 		}
@@ -509,7 +509,7 @@ func TestOverviewDashboardCacheHeatmapAndRangeToggle(t *testing.T) {
 	}
 	app2.srv = proxy.NewServer(app.store, app.client, app.catalog, app.cfg, nil)
 	tt2 := ui.NewTester(app2.view, 980, 700)
-	if _, ok := tt2.Find("总量 7.50K"); !ok {
+	if _, ok := tt2.Find("总量 3.70K"); !ok {
 		t.Fatal("expected persisted 30-day heatmap total preserved after restart")
 	}
 

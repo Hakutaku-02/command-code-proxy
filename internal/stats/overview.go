@@ -13,29 +13,33 @@ const (
 	Overview7Days
 )
 
-// HeatmapDay 表示 30 天日历热力图中的单天统计单元。
+// HeatmapDay 表示 30 天日历热力图中的单天统计单元（与 Summary / TimeBucket 保持同一口径）。
 type HeatmapDay struct {
-	Date            time.Time
-	DateStr         string
-	Weekday         int // 0=星期一 ... 6=星期日
-	Requests        int64
-	InputTokens     int64
-	OutputTokens    int64
-	CacheReadTokens int64
-	TotalTokens     int64 // InputTokens + OutputTokens
+	Date                 time.Time
+	DateStr              string
+	Weekday              int // 0=星期一 ... 6=星期日
+	Requests             int64
+	InputTokens          int64 // 未命中缓存的新输入
+	OutputTokens         int64
+	CacheReadTokens      int64
+	TotalTokens          int64 // 净消耗（InputTokens + OutputTokens）
+	TotalContextTokens   int64 // 总输入上下文（含缓存读取）
+	TotalProcessedTokens int64 // 总吞吐（TotalContextTokens + OutputTokens）
 }
 
 // OverviewSummary 汇总首页所需的多维度持久化统计指标、30 天热力图与折线图数据。
 type OverviewSummary struct {
-	Range           OverviewRange
-	Requests        int64
-	SuccessRequests int64
-	FailedRequests  int64
-	InputTokens     int64
-	OutputTokens    int64
-	TotalTokens     int64
-	CacheReadTokens int64
-	CacheHitRate    float64
+	Range                OverviewRange
+	Requests             int64
+	SuccessRequests      int64
+	FailedRequests       int64
+	InputTokens          int64 // 未命中缓存的新输入（与 Summary.InputTokens 一致）
+	OutputTokens         int64
+	TotalTokens          int64 // 净消耗（与 Summary.TotalTokens 一致）
+	TotalContextTokens   int64 // 总输入上下文（含缓存读取）
+	TotalProcessedTokens int64 // 总吞吐（TotalContextTokens + OutputTokens）
+	CacheReadTokens      int64
+	CacheHitRate         float64
 
 	Trend []TimeBucket
 
@@ -109,19 +113,24 @@ func AggregateOverview(events []Event, r OverviewRange, now time.Time) OverviewS
 			continue
 		}
 
-		_, totalIn := splitInputTokens(ev.InputTokens, ev.CacheReadTokens)
+		uncachedIn, totalIn := splitInputTokens(ev.InputTokens, ev.CacheReadTokens)
+		textOut, reasoning := splitOutputTokens(ev.OutputTokens, ev.ReasoningTokens)
+		outTotal := textOut + reasoning
+		netTok := uncachedIn + outTotal
+		procTok := totalIn + outTotal
 
 		// 热力图：按本地自然日匹配最近 30 天
 		dayKey := ts.Format("2006-01-02")
 		if idx, ok := heatmapIdx[dayKey]; ok {
 			hd := &out.Heatmap[idx]
 			hd.Requests++
-			hd.InputTokens += totalIn
-			hd.OutputTokens += ev.OutputTokens
+			hd.InputTokens += uncachedIn
+			hd.OutputTokens += outTotal
 			hd.CacheReadTokens += ev.CacheReadTokens
-			tok := totalIn + ev.OutputTokens
-			hd.TotalTokens += tok
-			out.HeatmapTotalTokens += tok
+			hd.TotalTokens += netTok
+			hd.TotalContextTokens += totalIn
+			hd.TotalProcessedTokens += procTok
+			out.HeatmapTotalTokens += netTok
 		}
 
 		// 顶部卡片与折线图：匹配 [trendStart, nowLocal]
@@ -134,9 +143,10 @@ func AggregateOverview(events []Event, r OverviewRange, now time.Time) OverviewS
 		} else {
 			out.FailedRequests++
 		}
-		out.InputTokens += totalIn
-		out.OutputTokens += ev.OutputTokens
+		out.InputTokens += uncachedIn
+		out.OutputTokens += outTotal
 		out.CacheReadTokens += ev.CacheReadTokens
+		out.TotalContextTokens += totalIn
 
 		var bKey string
 		if r == Overview24Hours {
@@ -152,15 +162,18 @@ func AggregateOverview(events []Event, r OverviewRange, now time.Time) OverviewS
 			} else {
 				tb.FailedRequests++
 			}
-			tb.InputTokens += totalIn
-			tb.OutputTokens += ev.OutputTokens
+			tb.InputTokens += uncachedIn
+			tb.OutputTokens += outTotal
+			tb.TextOutputTokens += textOut
+			tb.ReasoningTokens += reasoning
 			tb.CacheReadTokens += ev.CacheReadTokens
-			tb.TotalTokens += totalIn + ev.OutputTokens
+			tb.TotalTokens += netTok
 		}
 	}
 
 	out.TotalTokens = out.InputTokens + out.OutputTokens
-	out.CacheHitRate = calcCacheHitRate(out.InputTokens, out.CacheReadTokens)
+	out.TotalProcessedTokens = out.TotalContextTokens + out.OutputTokens
+	out.CacheHitRate = calcCacheHitRate(out.TotalContextTokens, out.CacheReadTokens)
 	for _, hd := range out.Heatmap {
 		if hd.TotalTokens > out.HeatmapMaxTokens {
 			out.HeatmapMaxTokens = hd.TotalTokens

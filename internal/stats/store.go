@@ -3,8 +3,10 @@ package stats
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -70,24 +72,24 @@ func (s *Store) load() error {
 	}
 	defer f.Close()
 
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
+	reader := bufio.NewReaderSize(f, 64*1024)
 	var loaded []Event
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
-			continue
+	for {
+		lineBytes, readErr := reader.ReadBytes('\n')
+		line := strings.TrimSpace(string(bytes.TrimRight(lineBytes, "\r\n")))
+		if line != "" {
+			var ev Event
+			if err := json.Unmarshal([]byte(line), &ev); err == nil {
+				normalizeEvent(&ev)
+				loaded = append(loaded, ev)
+			}
 		}
-		var ev Event
-		if err := json.Unmarshal([]byte(line), &ev); err != nil {
-			// 单行损坏时跳过，避免影响其余历史统计加载。
-			continue
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				break
+			}
+			return readErr
 		}
-		normalizeEvent(&ev)
-		loaded = append(loaded, ev)
-	}
-	if err := scanner.Err(); err != nil {
-		return err
 	}
 
 	s.mu.Lock()

@@ -3,6 +3,7 @@ package stats
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -215,30 +216,36 @@ func TestAggregateOverview24h7dAndHeatmap(t *testing.T) {
 	if ov24.Requests != 2 || ov24.SuccessRequests != 1 || ov24.FailedRequests != 1 {
 		t.Fatalf("unexpected 24h requests: %+v", ov24)
 	}
-	if ov24.InputTokens != 1100 || ov24.OutputTokens != 100 || ov24.TotalTokens != 1200 || ov24.CacheReadTokens != 600 {
+	// 24h 净未命中输入 = (1000-600) + 100 = 500；净消耗 = 500 + 100 = 600；总上下文 = 1100
+	if ov24.InputTokens != 500 || ov24.OutputTokens != 100 || ov24.TotalTokens != 600 || ov24.TotalContextTokens != 1100 || ov24.CacheReadTokens != 600 {
 		t.Fatalf("unexpected 24h tokens: %+v", ov24)
 	}
 	// cache hit rate: 600 / 1100 = 0.5454...
 	if ov24.CacheHitRate < 0.54 || ov24.CacheHitRate > 0.55 {
 		t.Fatalf("unexpected 24h cache hit rate: %v", ov24.CacheHitRate)
 	}
-	if len(ov24.Trend) != 24 || ov24.Trend[23].Label != "09:00" || ov24.Trend[21].TotalTokens != 1100 {
+	if len(ov24.Trend) != 24 || ov24.Trend[23].Label != "09:00" || ov24.Trend[21].TotalTokens != 500 {
 		t.Fatalf("unexpected 24h trend buckets: len=%d last=%+v h07=%+v", len(ov24.Trend), ov24.Trend[23], ov24.Trend[21])
 	}
 	if len(ov24.Heatmap) != 30 {
 		t.Fatalf("expected 30 heatmap days, got %d", len(ov24.Heatmap))
 	}
-	// 30d total = 1100 + 100 + 1200 + 1300 = 3700, max = 1300 (from -20d)
-	if ov24.HeatmapTotalTokens != 3700 || ov24.HeatmapMaxTokens != 1300 {
+	// 30d net total = (400+100) + 100 + (500+200) + (800+300) = 2400, max = 1100 (from -20d)
+	if ov24.HeatmapTotalTokens != 2400 || ov24.HeatmapMaxTokens != 1100 {
 		t.Fatalf("unexpected 30d heatmap totals: total=%d max=%d", ov24.HeatmapTotalTokens, ov24.HeatmapMaxTokens)
 	}
 
 	ov7 := AggregateOverview(events, Overview7Days, now)
-	if ov7.Requests != 3 || ov7.InputTokens != 2100 || ov7.OutputTokens != 300 || ov7.CacheReadTokens != 1100 {
+	if ov7.Requests != 3 || ov7.InputTokens != 1000 || ov7.OutputTokens != 300 || ov7.TotalTokens != 1300 || ov7.TotalContextTokens != 2100 || ov7.CacheReadTokens != 1100 {
 		t.Fatalf("unexpected 7d summary: %+v", ov7)
 	}
-	if len(ov7.Trend) != 7 || ov7.Trend[6].Label != "11-28" || ov7.Trend[6].TotalTokens != 1100 {
+	if len(ov7.Trend) != 7 || ov7.Trend[6].Label != "11-28" || ov7.Trend[6].TotalTokens != 500 {
 		t.Fatalf("unexpected 7d trend buckets: len=%d today=%+v", len(ov7.Trend), ov7.Trend[6])
+	}
+	// 验证 24h / 7d 首页口径与统计页 Aggregate 严格对齐。
+	agg7 := Aggregate(events, Filter{Range: Range7Days, Now: now})
+	if ov7.InputTokens != agg7.InputTokens || ov7.TotalTokens != agg7.TotalTokens || ov7.TotalContextTokens != agg7.TotalContextTokens {
+		t.Fatalf("overview and aggregate mismatch: ov=%+v agg=%+v", ov7, agg7)
 	}
 }
 
@@ -308,7 +315,7 @@ func TestAggregateTokenBreakdownTopRequestsAndLegacyCompat(t *testing.T) {
 		t.Fatalf("expected mimo cache hit rate 0.20, got %+v", netSum.Models[1])
 	}
 
-	// 异常/脏数据兜底：若 CacheReadTokens > InputTokens，未命中新输入应钳制为 0，命中率不超过 100%
+	// 异常/脏数据兜底：若 CacheReadTokens > InputTokens 或 ReasoningTokens > OutputTokens，应钳制避免翻倍。
 	dirtySum := Aggregate([]Event{{
 		Timestamp:       now,
 		Model:           "deepseek/deepseek-v4.1-flash",
@@ -316,8 +323,31 @@ func TestAggregateTokenBreakdownTopRequestsAndLegacyCompat(t *testing.T) {
 		InputTokens:     100,
 		CacheReadTokens: 300,
 		OutputTokens:    50,
+		ReasoningTokens: 120,
 	}}, Filter{Range: RangeToday, Now: now})
 	if dirtySum.InputTokens != 0 || dirtySum.TotalContextTokens != 300 || dirtySum.CacheHitRate != 1.0 {
 		t.Fatalf("unexpected dirty-data clamp: %+v", dirtySum)
+	}
+	if dirtySum.OutputTokens != 50 || dirtySum.TextOutputTokens != 0 || dirtySum.ReasoningTokens != 50 {
+		t.Fatalf("unexpected reasoning clamp: out=%d text=%d reason=%d", dirtySum.OutputTokens, dirtySum.TextOutputTokens, dirtySum.ReasoningTokens)
+	}
+}
+
+func TestStoreLoadHandlesOversizedLineAbove2MiB(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, EventsFileName)
+	hugeErr := strings.Repeat("x", 2*1024*1024+1024)
+	content := `{"timestamp":"2026-11-28T08:00:00Z","model":"deepseek/deepseek-v4.1-flash","success":false,"status":502,"input_tokens":10,"output_tokens":0,"error":"` + hugeErr + `"}` + "\n" +
+		`{"timestamp":"2026-11-28T09:00:00Z","model":"deepseek/deepseek-v4.1-flash","success":true,"status":200,"input_tokens":50,"output_tokens":20}` + "\n"
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatalf("write oversized events: %v", err)
+	}
+	s, err := NewStore(dir)
+	if err != nil {
+		t.Fatalf("NewStore with >2MiB line failed: %v", err)
+	}
+	events, _ := s.Snapshot()
+	if len(events) != 2 || events[1].InputTokens != 50 {
+		t.Fatalf("expected 2 loaded events, got %d (%+v)", len(events), events)
 	}
 }

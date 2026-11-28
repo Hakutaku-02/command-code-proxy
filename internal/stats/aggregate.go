@@ -605,13 +605,16 @@ func percentile(vals []int64, p float64) int64 {
 }
 
 func splitOutputTokens(outputTokens, reasoningTokens int64) (textTokens, reasoning int64) {
+	if outputTokens < 0 {
+		outputTokens = 0
+	}
 	if reasoningTokens <= 0 {
 		return outputTokens, 0
 	}
-	if reasoningTokens <= outputTokens {
-		return outputTokens - reasoningTokens, reasoningTokens
+	if reasoningTokens > outputTokens {
+		return 0, outputTokens
 	}
-	return outputTokens, reasoningTokens
+	return outputTokens - reasoningTokens, reasoningTokens
 }
 
 func buildTopRequests(events []Event, sortBy TopSort, limit int) []TopRequestStat {
