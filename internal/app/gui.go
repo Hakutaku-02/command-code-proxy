@@ -138,6 +138,10 @@ func Run() error {
 	if err != nil {
 		return fmt.Errorf("初始化模型目录失败: %w", err)
 	}
+	if warn := catalog.LoadWarning(); warn != "" {
+		log.Print(warn)
+		bootWarnings = append(bootWarnings, warn)
+	}
 	statsStore, err := stats.NewStore(cfgDir)
 	if err != nil {
 		msg := fmt.Sprintf("加载历史统计失败，将从空统计起步: %v", err)

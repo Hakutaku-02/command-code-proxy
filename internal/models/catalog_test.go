@@ -246,3 +246,62 @@ func TestCacheRefreshMultiSelectAddAndRestore(t *testing.T) {
 		t.Fatalf("expected 3 enabled after batch allow, got %d", enabled)
 	}
 }
+
+func TestCorruptedCurrentConfigFallsBackToPreviousThenCore(t *testing.T) {
+	t.Run("current损坏时自动从previous恢复", func(t *testing.T) {
+		dir := t.TempDir()
+		mgr, err := NewManager(dir, nil, "")
+		if err != nil {
+			t.Fatalf("init NewManager: %v", err)
+		}
+		if _, err := mgr.AddModelsFromCache([]ModelEntry{{ID: "remote/fallback-ok", Name: "Fallback OK", Source: SourceRemoteGo}}); err != nil {
+			t.Fatalf("AddModelsFromCache: %v", err)
+		}
+		if err := mgr.SetEnabled("remote/fallback-ok", true); err != nil {
+			t.Fatalf("SetEnabled(true): %v", err)
+		}
+		// 再触发一次写入，使 models_previous.json 包含启用态的 remote/fallback-ok。
+		if err := mgr.SetEnabled("remote/fallback-ok", false); err != nil {
+			t.Fatalf("SetEnabled(false): %v", err)
+		}
+		// 破坏 models_current.json。
+		if err := os.WriteFile(mgr.CurrentPath(), []byte("{broken json,"), 0o600); err != nil {
+			t.Fatalf("corrupt current: %v", err)
+		}
+
+		reloaded, err := NewManager(dir, nil, "")
+		if err != nil {
+			t.Fatalf("expected fallback recovery, got err: %v", err)
+		}
+		if reloaded.LoadWarning() == "" {
+			t.Fatal("expected LoadWarning after corruption recovery")
+		}
+		if _, ok := reloaded.ResolveAllowed("remote/fallback-ok"); !ok {
+			t.Fatal("expected previous model remote/fallback-ok restored as enabled")
+		}
+		if _, err := os.Stat(mgr.CurrentPath() + ".corrupt"); err != nil {
+			t.Fatalf("expected corrupt backup file saved: %v", err)
+		}
+	})
+
+	t.Run("current和previous均损坏时回退内置核心模型", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.WriteFile(dir+"/"+CurrentFileName, []byte("{bad"), 0o600); err != nil {
+			t.Fatalf("seed corrupt current: %v", err)
+		}
+		if err := os.WriteFile(dir+"/"+PreviousFileName, []byte("{also bad"), 0o600); err != nil {
+			t.Fatalf("seed corrupt previous: %v", err)
+		}
+
+		mgr, err := NewManager(dir, nil, "")
+		if err != nil {
+			t.Fatalf("expected core fallback, got err: %v", err)
+		}
+		if mgr.LoadWarning() == "" {
+			t.Fatal("expected LoadWarning on core fallback")
+		}
+		if len(mgr.Snapshot().Models) != 3 {
+			t.Fatalf("expected 3 core models on fallback, got %d", len(mgr.Snapshot().Models))
+		}
+	})
+}

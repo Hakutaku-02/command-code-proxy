@@ -62,11 +62,12 @@ type V1Model struct {
 
 // Manager 负责线程安全地加载、轮转双配置文件、管理官网 Go 模型缓存与校验放行。
 type Manager struct {
-	mu         sync.RWMutex
-	dir        string
-	httpClient *http.Client
-	apiBaseURL string
-	cfg        ConfigFile
+	mu          sync.RWMutex
+	dir         string
+	httpClient  *http.Client
+	apiBaseURL  string
+	cfg         ConfigFile
+	loadWarning string
 }
 
 // NewManager 初始化模型配置管理器并自动加载或创建 models_current.json。
@@ -125,13 +126,27 @@ func (m *Manager) Load() error {
 	}
 
 	var cfg ConfigFile
+	recovered := false
 	if err := json.Unmarshal(raw, &cfg); err != nil {
-		return fmt.Errorf("解析 %s 失败: %w", CurrentFileName, err)
+		// 备份损坏的当前配置，优先尝试从上一次配置恢复，无可用备份再兜底内置核心模型。
+		_ = writeRawAtomic(m.dir, m.CurrentPath()+".corrupt", raw)
+		if prevCfg, ok := m.tryReadConfigFile(m.PreviousPath()); ok {
+			cfg = prevCfg
+			m.loadWarning = fmt.Sprintf("%s 损坏（%v），已自动从 %s 恢复", CurrentFileName, err, PreviousFileName)
+		} else {
+			cfg = ConfigFile{
+				SchemaVersion: CurrentSchemaVersion,
+				UpdatedAt:     time.Now(),
+				Models:        HardcodedCoreModels(),
+			}
+			m.loadWarning = fmt.Sprintf("%s 损坏（%v）且无可用备份，已重置为内置核心模型", CurrentFileName, err)
+		}
+		recovered = true
 	}
 	norm := normalizeEntries(cfg.Models)
 	stripLegacyRemote := cfg.SchemaVersion < CurrentSchemaVersion
 	upgraded, changed := upgradeEntries(HardcodedCoreModels(), norm, stripLegacyRemote)
-	if stripLegacyRemote || changed {
+	if recovered || stripLegacyRemote || changed {
 		cfg.SchemaVersion = CurrentSchemaVersion
 		cfg.Models = upgraded
 		cfg.UpdatedAt = time.Now()
@@ -143,6 +158,25 @@ func (m *Manager) Load() error {
 	}
 	m.cfg = cfg
 	return nil
+}
+
+// LoadWarning 返回最近一次 Load 触发损坏兜底恢复时的告警说明（无则为空）。
+func (m *Manager) LoadWarning() string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.loadWarning
+}
+
+func (m *Manager) tryReadConfigFile(path string) (ConfigFile, bool) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return ConfigFile{}, false
+	}
+	var cfg ConfigFile
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		return ConfigFile{}, false
+	}
+	return cfg, true
 }
 
 // HasPrevious 判断是否存在上一次保存的模型配置文件。
