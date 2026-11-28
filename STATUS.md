@@ -27,6 +27,12 @@
   16. 统一按 OpenAI Chat Completions 语义校准统计口径：`input_tokens` 视为已包含 `cache_read_tokens` 的总输入，统计聚合层统一拆出未命中新输入（`max(input - cache_read, 0)`）并按 `cache_read / total_input` 计算命中率（修复先前重复计入分母导致命中率被腰斩且上限卡死 50% 的问题），同时移除 Anthropic 风格的 `cache_write_tokens` 解析与展示；「模型 Token 拆解」卡片统一按全景总吞吐排序、计算占比并绘制 4 段全色进度条，同时在右上角保留净消耗参考，并在每个模型的明细行「输出」后补充显示「缓存命中率」。
   17. 优化桌面端顶部与通知交互（`gui.go`、`model_picker.go`、`stats_view.go`、`proxy/server.go`）：「复制地址」与「启动/停止代理」按钮与标题水平对齐；「当前账号」名称以主色/橙色胶囊徽章高亮区分；原 `a.notice` 槽位升级为常驻 4 态代理状态栏（`运行中`、`运行中 · 未登录账号`、`已停止`、`监听异常`）；移除「代理已在 ... 持续监听」提示，各页面操作提示按标签页隔离并在切页时自动清空；所有滚动容器向右侧外移 14px 轨道留白，彻底消除滚动条与卡片右边框重合同时保持工具栏与卡片右边界对齐；统一全页 `pillBadge`（`Padding(2, 8)` 居中包裹）使文字与徽章垂直居中对齐；重构「账号与配额」卡片为两行头部 + 分割线 + 三列并排配额仪表板（当前激活卡片带主色描边与淡底纹，第一行放置账号名称与 `Height(24)` 紧凑操作按钮，第二行统一 12px 展示邮箱、订阅标签与「当前使用」徽章，下方三列并排展示月度额度、5 小时配额与周配额）。
   18. 重构统一日志模块（新建 `internal/logging`，移除 `internal/proxy/logger.go` 与 `logger_test.go`，调整 `proxy/server.go` 与 `internal/app`）：统一采用单份按天切分（20 MiB 分片、14 天清理、内存窗口 200 条）的 JSONL 时间线，通过 `kind`（`request` / `action` / `system`）与 `level`（`info` / `warn` / `error`）区分记录，将请求专属字段收进 `request` 子对象并新增 `stream` 与失败阶段 `stage`（`read_body` / `validate` / `auth` / `upstream` / `stream`）；在桌面端埋点状态变更类关键操作（启停代理、网络与开关配置、模型放行/增删/缓存刷新/回退、OAuth 与手动导号/切号/删号、配额失败告警、清空统计，严格不记录密钥与正文）；将界面「请求日志」页升级为「运行日志」，支持 `全部 / 请求 / 操作与系统 / 仅异常` 4 态筛选与按类别排版着色，并在流式失败且 0 Token 时隐藏 `in:0 out:0`。同时在 `proxy/translate.go` 为客户端传入的 `max_tokens` / `max_completion_tokens` 增加 `2048` 最小下限兜底，避免小请求触发上游默认思考模型的 `thinking_budget`（1024）校验报错。
+  19. 质量与稳定性审计修复（针对已确认问题闭环）：
+      - 统一首页与统计页口径：`internal/stats/overview.go` 改为按未命中新输入 `InputTokens`、净消耗 `TotalTokens` 与总上下文 `TotalContextTokens` 聚合（与 `aggregate.go` 一致）；`splitOutputTokens` 在 `reasoning > output` 脏数据时钳位为 `0 / output` 避免双计。
+      - `internal/stats/store.go` 与 `internal/logging/store.go` 改用 `bufio.NewReaderSize` + `ReadBytes('\n')` 逐行流式解析并区分真实 I/O 错误，彻底解除 1–2 MiB 行长限制及日志静默截断。
+      - `internal/models/catalog.go` 在 `models_current.json` 损坏时备份 `.corrupt`，优先回退读取 `models_previous.json`，再回退 `HardcodedCoreModels()`，并在桌面端通过 `LoadWarning()` 提示告警而不阻塞启动。
+      - `internal/accounts/store.go` 修复 `Upsert` 更新已有账号时 `CreatedAt == 0` 死分支并保留原创建时间；`Remove` 改为先删除加密文件（仅忽略 `os.ErrNotExist`）再改内存和写 `index.json`，避免占用删除失败导致重启后孤儿文件复活账号。
+      - `internal/proxy/server.go` 修复非流式在部分正文后出现上游错误仍回 `200` 与日志 `502` 冲突的问题；`internal/cc/client.go` 为 `CLIVersion` 读写补齐 `sync.RWMutex` 并发保护（`SetCLIVersion` / `cliVersion`）。
 - **涉及的文件**：
   - `main.go`
   - `build.ps1`、`build/{portable,setup}/.gitkeep`
@@ -50,5 +56,4 @@
 
 ## 四、下次最该做的事
 
-1. 运行 `build.ps1` 或本地启动程序，在实际操作（启停代理、切账号、改模型放行）与发起代理请求后，检查「运行日志」页的 4 态筛选、颜色区分与磁盘 JSONL 文件内容。
-2. 审阅并提交 `refactor_logging_module` 分支上的本次日志模块重构改动，视需要合并回 `main`。
+1. 审阅本次第一批审计修复改动并决定是否创建 Git Commit，以及是否需要排期处理剩余理论/可选项（如 OAuth `/callback/complete` 的 `state` 校验、`gui.go` 托盘读取状态加锁）。
