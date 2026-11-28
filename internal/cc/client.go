@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -34,10 +35,31 @@ type RequestMeta struct {
 
 // Client 负责向 Command Code 上游服务发起请求。
 type Client struct {
+	mu         sync.RWMutex
 	BaseURL    string
 	WebURL     string
 	CLIVersion string
 	HTTP       *http.Client
+}
+
+// SetCLIVersion 并发安全地更新默认使用的 Command Code CLI 版本号。
+func (c *Client) SetCLIVersion(v string) {
+	if c == nil || v == "" {
+		return
+	}
+	c.mu.Lock()
+	c.CLIVersion = v
+	c.mu.Unlock()
+}
+
+func (c *Client) cliVersion() string {
+	c.mu.RLock()
+	ver := c.CLIVersion
+	c.mu.RUnlock()
+	if ver == "" {
+		return DefaultCLIVer
+	}
+	return ver
 }
 
 // NewClient 创建一个默认配置的 Command Code 上游客户端。
@@ -101,10 +123,7 @@ func (c *Client) Generate(ctx context.Context, apiKey string, payload any, meta 
 	}
 	ver := meta.CLIVersion
 	if ver == "" {
-		ver = c.CLIVersion
-	}
-	if ver == "" {
-		ver = DefaultCLIVer
+		ver = c.cliVersion()
 	}
 	slug := "workspace"
 	if meta.Cwd != "" {
@@ -213,10 +232,7 @@ func (c *Client) FetchQuota(ctx context.Context, apiKey string) QuotaInfo {
 	qCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 
-	ver := c.CLIVersion
-	if ver == "" {
-		ver = DefaultCLIVer
-	}
+	ver := c.cliVersion()
 
 	type res struct {
 		data map[string]any
