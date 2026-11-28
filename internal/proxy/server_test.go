@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -646,4 +647,70 @@ func TestBuildFromChatCompletionsClampsSmallMaxTokens(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestBufferedResponseWithPartialTextAndUpstreamErrorReturns502(t *testing.T) {
+	srv, _, gw, cleanup := setupTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "{\"type\":\"text-delta\",\"text\":\"half reply\"}\n{\"type\":\"error\",\"error\":\"upstream aborted mid-way\"}\n")
+	})
+	defer cleanup()
+
+	ls, err := logging.NewStore("")
+	if err != nil {
+		t.Fatalf("logging.NewStore: %v", err)
+	}
+	srv.SetLogStore(ls)
+
+	resp, err := http.Post(gw.URL+"/v1/chat/completions", "application/json",
+		strings.NewReader(`{"model":"deepseek/deepseek-v4.1-flash","stream":false,"messages":[{"role":"user","content":"hi"}]}`))
+	if err != nil {
+		t.Fatalf("POST buffered partial error: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("expected HTTP 502 on upstream error after partial text, got %d body=%s", resp.StatusCode, string(body))
+	}
+	if !strings.Contains(string(body), "upstream aborted mid-way") {
+		t.Fatalf("expected error body to propagate upstream message, got %s", string(body))
+	}
+
+	logs, _ := ls.Snapshot()
+	if len(logs) != 1 || logs[0].Request == nil || logs[0].Request.Status != http.StatusBadGateway || logs[0].Request.Stage != "upstream" {
+		t.Fatalf("expected matching 502 upstream log, got %+v", logs)
+	}
+}
+
+func TestUpdateConfigConcurrentWithRequestsNoRace(t *testing.T) {
+	srv, _, gw, cleanup := setupTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "{\"type\":\"text-delta\",\"text\":\"ok\"}\n{\"type\":\"finish\",\"finishReason\":\"stop\"}\n")
+	})
+	defer cleanup()
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			cfg := config.Config{CommandCodeVersion: "1.62.2"}
+			if idx%2 == 0 {
+				cfg.CommandCodeVersion = "1.63.0"
+			}
+			srv.UpdateConfig(cfg)
+		}(i)
+
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			resp, err := http.Post(gw.URL+"/v1/chat/completions", "application/json",
+				strings.NewReader(`{"model":"deepseek/deepseek-v4.1-flash","stream":false,"messages":[{"role":"user","content":"ping"}]}`))
+			if err != nil {
+				t.Errorf("POST failed: %v", err)
+				return
+			}
+			resp.Body.Close()
+		}()
+	}
+	wg.Wait()
 }

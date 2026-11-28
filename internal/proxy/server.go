@@ -169,7 +169,7 @@ func (s *Server) UpdateConfig(cfg config.Config) {
 	s.mu.Lock()
 	s.cfg = cfg
 	if s.client != nil && cfg.CommandCodeVersion != "" {
-		s.client.CLIVersion = cfg.CommandCodeVersion
+		s.client.SetCLIVersion(cfg.CommandCodeVersion)
 	}
 	s.mu.Unlock()
 	s.notify()
@@ -510,7 +510,8 @@ func (s *Server) relayChatBuffered(w http.ResponseWriter, body io.Reader, model 
 		writeErrorJSON(w, http.StatusBadGateway, "upstream_error", err.Error())
 		return usage, len(toolCalls), err.Error()
 	}
-	if upstreamErr != "" && textBuf.Len() == 0 && len(toolCalls) == 0 {
+	// 只要上游返回了错误事件，即便此前已有部分正文/工具调用也不得回 200，保证响应状态与请求日志一致。
+	if upstreamErr != "" {
 		writeErrorJSON(w, http.StatusBadGateway, "upstream_error", upstreamErr)
 		return usage, len(toolCalls), upstreamErr
 	}
