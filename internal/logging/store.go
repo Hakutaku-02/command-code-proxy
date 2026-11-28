@@ -2,8 +2,11 @@ package logging
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -428,22 +431,23 @@ func readEntriesNewestFirst(path string, limit int) ([]Entry, error) {
 	defer f.Close()
 
 	var all []Entry
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" {
-			continue
+	reader := bufio.NewReaderSize(f, 64*1024)
+	for {
+		rawLine, err := reader.ReadBytes('\n')
+		if err != nil && !errors.Is(err, io.EOF) {
+			return nil, fmt.Errorf("读取日志文件失败: %w", err)
 		}
-		var e Entry
-		if err := json.Unmarshal([]byte(line), &e); err != nil {
-			continue
+		trimmed := bytes.TrimSpace(rawLine)
+		if len(trimmed) > 0 {
+			var e Entry
+			if jsonErr := json.Unmarshal(trimmed, &e); jsonErr == nil && IsValidKind(e.Kind) {
+				normalizeEntry(&e, e.Timestamp)
+				all = append(all, e)
+			}
 		}
-		if !IsValidKind(e.Kind) {
-			continue
+		if errors.Is(err, io.EOF) {
+			break
 		}
-		normalizeEntry(&e, e.Timestamp)
-		all = append(all, e)
 	}
 	if len(all) == 0 {
 		return nil, nil

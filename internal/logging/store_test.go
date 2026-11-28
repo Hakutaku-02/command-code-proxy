@@ -235,3 +235,34 @@ func TestMemoryCapClearAndPureMemoryMode(t *testing.T) {
 		t.Fatalf("expected no new disk entries after Close, err=%v len=%d", err, len(afterClose))
 	}
 }
+
+func TestReadEntriesHandlesOversizedLineAbove1MiB(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now()
+	logPath := filepath.Join(dir, fmt.Sprintf("%s%s%s", logFilePrefix, now.Format("2006-01-02"), logFileExt))
+	hugeMsg := strings.Repeat("x", 1500*1024) // > 1 MiB 原 bufio.Scanner 默认上线
+	content := strings.Join([]string{
+		fmt.Sprintf(`{"timestamp":"2026-11-28T01:00:00Z","kind":"system","level":"info","message":%q}`, hugeMsg),
+		`{"timestamp":"2026-11-28T02:00:00Z","kind":"action","level":"info","action":"tail.ok","message":"after oversized line"}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(logPath, []byte(content), 0o644); err != nil {
+		t.Fatalf("write oversized log: %v", err)
+	}
+
+	store, err := NewStore(dir)
+	if err != nil {
+		t.Fatalf("NewStore failed on >1MiB line: %v", err)
+	}
+	defer store.Close()
+
+	entries, err := store.LoadRecent(10)
+	if err != nil {
+		t.Fatalf("LoadRecent failed: %v", err)
+	}
+	if len(entries) != 2 {
+		t.Fatalf("expected 2 entries across >1MiB line, got %d", len(entries))
+	}
+	if entries[0].Message != "after oversized line" || len(entries[1].Message) != maxStoredMessageBytes || !strings.HasSuffix(entries[1].Message, truncatedSuffix) {
+		t.Fatalf("unexpected entries loaded: newest=%q hugeLen=%d", entries[0].Message, len(entries[1].Message))
+	}
+}
