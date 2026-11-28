@@ -393,11 +393,19 @@ func BuildFromChatCompletions(body []byte, cwd string, resolveModel func(string)
 		}
 	}
 
-	maxTokens := 64000
+	const (
+		defaultMaxTokens     = 64000
+		minUpstreamMaxTokens = 2048
+	)
+	maxTokens := defaultMaxTokens
 	if mt, ok := toInt(raw["max_tokens"]); ok && mt > 0 {
 		maxTokens = mt
 	} else if mt, ok := toInt(raw["max_completion_tokens"]); ok && mt > 0 {
 		maxTokens = mt
+	}
+	// 上游默认思考模型（如 Qwen4-Max）带 thinking_budget=1024，要求输出上限大于思考预算
+	if maxTokens < minUpstreamMaxTokens {
+		maxTokens = minUpstreamMaxTokens
 	}
 
 	params := map[string]any{

@@ -604,3 +604,46 @@ func TestRequestFailureStagesRecordedInLogStore(t *testing.T) {
 		t.Fatalf("expected upstream stage 502, got %+v", logs[2])
 	}
 }
+
+func TestBuildFromChatCompletionsClampsSmallMaxTokens(t *testing.T) {
+	resolve := func(id string) (string, bool) { return id, true }
+	cases := []struct {
+		name string
+		body string
+		want int
+	}{
+		{
+			name: "default_omitted",
+			body: `{"model":"Qwen/Qwen4-Max","messages":[{"role":"user","content":"hi"}]}`,
+			want: 64000,
+		},
+		{
+			name: "clamp_small_max_tokens",
+			body: `{"model":"Qwen/Qwen4-Max","max_tokens":1000,"messages":[{"role":"user","content":"hi"}]}`,
+			want: 2048,
+		},
+		{
+			name: "clamp_small_max_completion_tokens",
+			body: `{"model":"Qwen/Qwen4-Max","max_completion_tokens":512,"messages":[{"role":"user","content":"hi"}]}`,
+			want: 2048,
+		},
+		{
+			name: "preserve_sufficient_max_tokens",
+			body: `{"model":"Qwen/Qwen4-Max","max_tokens":4096,"messages":[{"role":"user","content":"hi"}]}`,
+			want: 4096,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req, err := BuildFromChatCompletions([]byte(tc.body), "", resolve)
+			if err != nil {
+				t.Fatalf("BuildFromChatCompletions: %v", err)
+			}
+			params, _ := req.Payload["params"].(map[string]any)
+			got, _ := params["max_tokens"].(int)
+			if got != tc.want {
+				t.Fatalf("params.max_tokens=%d, want %d", got, tc.want)
+			}
+		})
+	}
+}
