@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -77,5 +78,69 @@ func TestStoreCompatibilityAndCRUD(t *testing.T) {
 	activeID, list := s2.Snapshot()
 	if len(list) != 1 || activeID != "user-1" {
 		t.Fatalf("unexpected snapshot after remove: active=%s len=%d", activeID, len(list))
+	}
+}
+
+func TestUpsertPreservesCreatedAtAndRemoveFailureKeepsState(t *testing.T) {
+	dir := t.TempDir()
+	key := DeriveKey("6ea5e49b6f3d2b8fd271881534363d11")
+	s := NewStoreWithKey(dir, key)
+	if err := s.Load(); err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+
+	const originalCreatedAt int64 = 1700000123
+	if err := s.Upsert(Account{
+		UserID:    "u-preserve",
+		UserName:  "alice",
+		Email:     "alice@example.com",
+		APIKey:    "cc_key_1",
+		CreatedAt: originalCreatedAt,
+	}, true); err != nil {
+		t.Fatalf("initial Upsert: %v", err)
+	}
+
+	// 模拟后台刷新或重新登录传入 CreatedAt==0，应当保留原有 CreatedAt 而不是覆盖成当前时间。
+	if err := s.Upsert(Account{
+		UserID:   "u-preserve",
+		UserName: "alice-updated",
+		Email:    "alice@example.com",
+		APIKey:   "cc_key_1",
+	}, false); err != nil {
+		t.Fatalf("update Upsert: %v", err)
+	}
+	_, list := s.Snapshot()
+	if len(list) != 1 || list[0].CreatedAt != originalCreatedAt || list[0].UserName != "alice-updated" {
+		t.Fatalf("expected CreatedAt=%d preserved on update, got %+v", originalCreatedAt, list)
+	}
+
+	// 验证磁盘文件删除失败时，Remove 返回错误且不改写内存与 index.json（避免重启后孤儿文件复活）。
+	accPath := filepath.Join(dir, accountsDirName, AccountFileName("u-preserve"))
+	if runtime.GOOS == "windows" {
+		lockedFile, err := os.Open(accPath)
+		if err != nil {
+			t.Fatalf("open lock file: %v", err)
+		}
+		err = s.Remove("u-preserve")
+		_ = lockedFile.Close()
+		if err == nil {
+			t.Fatal("expected Remove error when account file is held open on Windows")
+		}
+		activeID, afterFail := s.Snapshot()
+		if activeID != "u-preserve" || len(afterFail) != 1 {
+			t.Fatalf("expected account preserved on Remove error, got active=%s len=%d", activeID, len(afterFail))
+		}
+	}
+
+	// 句柄释放后 Remove 应正常删除；即使账号文件已不存在，再次/孤立删除也不应报错阻塞清理。
+	if err := s.Remove("u-preserve"); err != nil {
+		t.Fatalf("Remove after unlock failed: %v", err)
+	}
+	reloaded := NewStoreWithKey(dir, key)
+	if err := reloaded.Load(); err != nil {
+		t.Fatalf("reload failed: %v", err)
+	}
+	if _, afterReload := reloaded.Snapshot(); len(afterReload) != 0 {
+		t.Fatalf("expected 0 accounts after clean remove+reload, got %+v", afterReload)
 	}
 }

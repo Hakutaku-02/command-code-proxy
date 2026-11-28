@@ -245,9 +245,6 @@ func (s *Store) Upsert(acc Account, setActive bool) error {
 		acc.UserID = "manual-" + hex.EncodeToString(sum[:8])
 	}
 	now := time.Now().Unix()
-	if acc.CreatedAt == 0 {
-		acc.CreatedAt = now
-	}
 	acc.LastUsed = now
 
 	s.mu.Lock()
@@ -258,12 +255,18 @@ func (s *Store) Upsert(acc Account, setActive bool) error {
 			if acc.CreatedAt == 0 {
 				acc.CreatedAt = s.index.Accounts[i].CreatedAt
 			}
+			if acc.CreatedAt == 0 {
+				acc.CreatedAt = now
+			}
 			s.index.Accounts[i] = acc
 			updated = true
 			break
 		}
 	}
 	if !updated {
+		if acc.CreatedAt == 0 {
+			acc.CreatedAt = now
+		}
 		s.index.Accounts = append(s.index.Accounts, acc)
 	}
 	if setActive || s.index.ActiveUserID == "" {
@@ -306,6 +309,11 @@ func (s *Store) Remove(userID string) error {
 	if !found {
 		return nil
 	}
+	// 先删除加密账号文件，防止文件被占用删不掉时索引提前抹除、重启后 Load 合并孤儿文件复活账号。
+	accPath := filepath.Join(s.dir, AccountFileName(userID))
+	if err := os.Remove(accPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
 	s.index.Accounts = next
 	if s.index.ActiveUserID == userID {
 		if len(next) > 0 {
@@ -314,7 +322,6 @@ func (s *Store) Remove(userID string) error {
 			s.index.ActiveUserID = ""
 		}
 	}
-	_ = os.Remove(filepath.Join(s.dir, AccountFileName(userID)))
 	return s.writeIndexLocked()
 }
 
