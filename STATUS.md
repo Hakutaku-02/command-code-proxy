@@ -2,8 +2,8 @@
 
 ## 一、架构健康度
 
-- **模块总数**：8 个（`main` 入口 + 7 个内部包：`internal/config`、`internal/accounts`、`internal/models`、`internal/cc`、`internal/stats`、`internal/proxy`、`internal/app`）
-- **依赖关系**：单向无环（`app` -> `config` / `accounts` / `models` / `cc` / `stats` / `proxy`；`proxy` -> `accounts` / `cc` / `config` / `models` / `stats`；底层包互不反向依赖）
+- **模块总数**：9 个（`main` 入口 + 8 个内部包：`internal/config`、`internal/accounts`、`internal/models`、`internal/cc`、`internal/stats`、`internal/logging`、`internal/proxy`、`internal/app`）
+- **依赖关系**：单向无环（`app` -> `config` / `accounts` / `models` / `cc` / `stats` / `logging` / `proxy`；`proxy` -> `accounts` / `cc` / `config` / `logging` / `models` / `stats`；底层包互不反向依赖，`logging` 仅依赖 Go 标准库）
 - **违规跨模块调用**：0 处
 
 ## 二、本次变更影响范围
@@ -26,6 +26,7 @@
   15. 将 `visualize`（`14443f1`）通过快进合并正式合入 `main`，并将 `visualize` 分支推送至远端 `origin/visualize`，同时清理 `ai_data_visualization` 临时工作树。
   16. 统一按 OpenAI Chat Completions 语义校准统计口径：`input_tokens` 视为已包含 `cache_read_tokens` 的总输入，统计聚合层统一拆出未命中新输入（`max(input - cache_read, 0)`）并按 `cache_read / total_input` 计算命中率（修复先前重复计入分母导致命中率被腰斩且上限卡死 50% 的问题），同时移除 Anthropic 风格的 `cache_write_tokens` 解析与展示；「模型 Token 拆解」卡片统一按全景总吞吐排序、计算占比并绘制 4 段全色进度条，同时在右上角保留净消耗参考，并在每个模型的明细行「输出」后补充显示「缓存命中率」。
   17. 优化桌面端顶部与通知交互（`gui.go`、`model_picker.go`、`stats_view.go`、`proxy/server.go`）：「复制地址」与「启动/停止代理」按钮与标题水平对齐；「当前账号」名称以主色/橙色胶囊徽章高亮区分；原 `a.notice` 槽位升级为常驻 4 态代理状态栏（`运行中`、`运行中 · 未登录账号`、`已停止`、`监听异常`）；移除「代理已在 ... 持续监听」提示，各页面操作提示按标签页隔离并在切页时自动清空；所有滚动容器向右侧外移 14px 轨道留白，彻底消除滚动条与卡片右边框重合同时保持工具栏与卡片右边界对齐；统一全页 `pillBadge`（`Padding(2, 8)` 居中包裹）使文字与徽章垂直居中对齐；重构「账号与配额」卡片为两行头部 + 分割线 + 三列并排配额仪表板（当前激活卡片带主色描边与淡底纹，第一行放置账号名称与 `Height(24)` 紧凑操作按钮，第二行统一 12px 展示邮箱、订阅标签与「当前使用」徽章，下方三列并排展示月度额度、5 小时配额与周配额）。
+  18. 重构统一日志模块（新建 `internal/logging`，移除 `internal/proxy/logger.go` 与 `logger_test.go`，调整 `proxy/server.go` 与 `internal/app`）：统一采用单份按天切分（20 MiB 分片、14 天清理、内存窗口 200 条）的 JSONL 时间线，通过 `kind`（`request` / `action` / `system`）与 `level`（`info` / `warn` / `error`）区分记录，将请求专属字段收进 `request` 子对象并新增 `stream` 与失败阶段 `stage`（`read_body` / `validate` / `auth` / `upstream` / `stream`）；在桌面端埋点状态变更类关键操作（启停代理、网络与开关配置、模型放行/增删/缓存刷新/回退、OAuth 与手动导号/切号/删号、配额失败告警、清空统计，严格不记录密钥与正文）；将界面「请求日志」页升级为「运行日志」，支持 `全部 / 请求 / 操作与系统 / 仅异常` 4 态筛选与按类别排版着色，并在流式失败且 0 Token 时隐藏 `in:0 out:0`。同时在 `proxy/translate.go` 为客户端传入的 `max_tokens` / `max_completion_tokens` 增加 `2048` 最小下限兜底，避免小请求触发上游默认思考模型的 `thinking_budget`（1024）校验报错。
 - **涉及的文件**：
   - `main.go`
   - `build.ps1`、`build/{portable,setup}/.gitkeep`
@@ -34,18 +35,20 @@
   - `internal/models/{catalog.go,catalog_test.go}`
   - `internal/cc/{client.go,oauth.go,oauth_test.go}`
   - `internal/stats/{store.go,aggregate.go,overview.go,store_test.go}`
-  - `internal/proxy/{translate.go,logger.go,logger_test.go,server.go,server_test.go}`
-  - `internal/app/{gui.go,model_picker.go,overview_charts.go,stats_view.go,stats_view_test.go}`
+  - `internal/logging/{entry.go,store.go,store_test.go}`
+  - `internal/proxy/{translate.go,server.go,server_test.go}`
+  - `internal/app/{gui.go,model_picker.go,overview_charts.go,stats_view.go,logs_view.go,stats_view_test.go,logs_view_test.go}`
   - `go.mod`、`go.sum`、`.gitignore`、`STATUS.md`
-- **接口契约变化**：无接口契约变更；对外仍只提供 `GET /v1/models` 与 `POST /v1/chat/completions`（非白名单模型返回 `400 model_not_allowed`，单次请求体上限 `128 MiB`，超限返回 `413 request_too_large`，工具调用流结束固定返回 `"finish_reason":"tool_calls"`）。
+- **接口契约变化**：外部 HTTP 接口无变化；内部 `proxy.Server.Snapshot()` 简化为仅返回 `Stats`，日志读写统一由 `logging.Store` 承载，回读历史日志文件时自动跳过不含 `kind` 的旧格式行。
 
 ## 三、已知风险点
 
-1. Command Code `/alpha/generate`、`/alpha/billing/credits` 等属于非公开上游接口，若官方后续变更请求体或响应字段结构，需要同步跟进解析逻辑；且虽然本地网关已放宽到 `128 MiB`，若极端超长图文上下文触及 Command Code 上游自身限制，上游仍可能拒收（现已可在本地日志中直接查看 `request_bytes` 与完整上游错误）。
+1. Command Code `/alpha/generate`、`/alpha/billing/credits` 等属于非公开上游接口，若官方后续变更请求体或响应字段结构，需要同步跟进解析逻辑；且虽然本地网关已放宽到 `128 MiB`，若极端超长图文上下文触及 Command Code 上游自身限制，上游仍可能拒收（现已可在本地日志中直接查看 `request_bytes`、`stage` 与完整上游错误）。
 2. 账号加密密钥依赖当前 Windows 机器标识（`MachineGuid` / `MachineID`），跨设备复制账号文件或系统重装后无法解密旧文件，需重新扫码/OAuth 登录。
 3. 若接入完全不携带任何工作目录描述（也不传 `x-cwd`）且无 `system` 提示词的极简客户端，上游仍会按 `"."` 注入默认系统提示词（工作目录显示 `.`，不再泄露网关磁盘路径）。
+4. 本次升级前遗留的不含 `kind` 字段的旧版 `.log` 行在启动回读「运行日志」界面时会被跳过（磁盘原文件仍保留，可手动查阅），新产生的请求、操作与系统事件均按新结构落盘。
 
 ## 四、下次最该做的事
 
-1. 退出旧版 `cmdc-proxy.exe`（若正在运行）后启动最新编译的 `build\portable\cmdc-proxy.exe`（或 `build\setup\cmdc-proxy.exe`），确认首页与「数据统计」页缓存命中率与 MiniMax Code 口径一致（约 84%+）。
-2. 审阅并提交本次缓存口径修复与 `STATUS.md` 更新，并视需要推送到 `origin/main`。
+1. 运行 `build.ps1` 或本地启动程序，在实际操作（启停代理、切账号、改模型放行）与发起代理请求后，检查「运行日志」页的 4 态筛选、颜色区分与磁盘 JSONL 文件内容。
+2. 审阅并提交 `refactor_logging_module` 分支上的本次日志模块重构改动，视需要合并回 `main`。
