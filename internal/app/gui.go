@@ -68,9 +68,16 @@ type GatewayApp struct {
 	manualAPIKey      string
 
 	// 数据可视化页状态与聚合结果缓存（仅主线程 view() 读写）。
+	overviewRangeIdx  int
+	cachedOverviewVer uint64
+	cachedOverviewKey string
+	cachedOverview    stats.OverviewSummary
+
 	statsRangeIdx     int
 	statsProjectDir   string
 	statsProjectSort  int
+	statsTrendModeIdx int
+	statsTopSortIdx   int
 	statsConfirmClear bool
 	cachedStatsVer    uint64
 	cachedStatsKey    string
@@ -520,7 +527,7 @@ func (a *GatewayApp) view(c *ui.Context) {
 
 		switch a.tab {
 		case 0:
-			a.viewOverviewTab(c, t, stats)
+			a.viewOverviewTab(c, t)
 		case 1:
 			a.viewStatsTab(c, t)
 		case 2:
@@ -573,61 +580,101 @@ func (a *GatewayApp) viewHeader(c *ui.Context, t *ui.Theme, stats proxy.Stats, a
 	})
 }
 
-func (a *GatewayApp) viewOverviewTab(c *ui.Context, t *ui.Theme, stats proxy.Stats) {
+func (a *GatewayApp) viewOverviewTab(c *ui.Context, t *ui.Theme) {
+	ov := a.currentOverviewSummary()
 	enabledCnt, totalCnt := a.catalog.AllowedCount()
-	ui.Column(c).Grow(1).Gap(14).Children(func() {
-		ui.Row(c).Gap(12).Children(func() {
-			metricCard(c, t, "累计请求", fmt.Sprintf("%d (成功 %d / 失败 %d)", stats.TotalRequests, stats.SuccessRequests, stats.FailedRequests))
-			metricCard(c, t, "输入 / 输出 Tokens", fmt.Sprintf("%d / %d", stats.InputTokens, stats.OutputTokens))
-			metricCard(c, t, "已放行模型", fmt.Sprintf("%d / %d 款", enabledCnt, totalCnt))
-		})
+	rangeLabel := "近 24 小时"
+	if ov.Range == stats.Overview7Days {
+		rangeLabel = "近 7 天"
+	}
 
-		ui.Column(c).Padding(14).Gap(10).Border(1, t.Border).Radius(8).Children(func() {
-			ui.Text(c, "网关参数").FontSize(14).Bold()
-			ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, "监听地址").Width(80).FontSize(13)
-				ui.TextInput(c.Key("host"), &a.hostInput).Width(140).Placeholder("127.0.0.1")
-				ui.Text(c, "端口").FontSize(13)
-				ui.TextInput(c.Key("port"), &a.portInput).Width(90).Placeholder("11459")
-				if ui.PrimaryButton(c, "保存并应用").Clicked() {
-					a.applyNetworkConfig()
-				}
+	ui.Scroll(c.Key("overview-scroll")).Grow(1).Children(func() {
+		ui.Column(c).Gap(10).Padding(0, 4, 6, 0).Children(func() {
+			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+				ui.Text(c, "用量概览").FontSize(13).Bold()
+				ui.Spacer(c)
+				ui.Segmented(c.Key("ov-range"), &a.overviewRangeIdx, "24小时", "7天")
 			})
 
-			a.mu.RLock()
-			autoStart := a.cfg.AutoStartProxy
-			closeTray := a.cfg.CloseToTray
-			a.mu.RUnlock()
+			ui.Row(c).Gap(10).AlignItems(ui.Stretch).Children(func() {
+				kpiSubCard(c, t, "请求次数",
+					formatCompactInt(ov.Requests),
+					fmt.Sprintf("%s · 成功 %d / 失败 %d", rangeLabel, ov.SuccessRequests, ov.FailedRequests),
+					t.Accent)
+				kpiSubCard(c, t, "输入 / 输出 Tokens",
+					formatCompactInt(ov.TotalTokens),
+					fmt.Sprintf("入 %s · 出 %s", formatCompactInt(ov.InputTokens), formatCompactInt(ov.OutputTokens)),
+					t.Text)
+				kpiSubCard(c, t, "缓存读取",
+					formatCompactInt(ov.CacheReadTokens),
+					fmt.Sprintf("命中率约 %.1f%%", ov.CacheHitRate*100),
+					t.Success)
+				kpiSubCard(c, t, "已放行模型",
+					fmt.Sprintf("%d / %d 款", enabledCnt, totalCnt),
+					"仅放行列表启用模型",
+					t.Text)
+			})
 
-			ui.Row(c).Gap(20).AlignItems(ui.Center).Children(func() {
-				ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-					v := autoStart
-					if ui.Switch(c.Key("autostart"), &v).Changed() {
-						a.mu.Lock()
-						a.cfg.AutoStartProxy = v
-						a.mu.Unlock()
-						a.saveConfigField()
-					}
-					ui.Text(c, "启动时自动开启代理").FontSize(13)
+			ui.Row(c).Gap(10).AlignItems(ui.Stretch).Children(func() {
+				a.viewOverviewHeatmapCard(c, t, ov)
+				a.viewOverviewLineChartCard(c, t, ov)
+			})
+
+			base := strings.TrimSuffix(a.baseURL(), "/v1")
+			ui.Row(c).Gap(10).AlignItems(ui.Stretch).Children(func() {
+				ui.Column(c.Key("ov-card-params")).Grow(1).Basis(0).Padding(12).Gap(8).Border(1, t.Border).Radius(8).Children(func() {
+					ui.Text(c, "网关参数").FontSize(13).Bold()
+					// 窄窗口（最小宽度 740）下半区宽度仅约 320px，表单行与开关行需支持自动换行且子项不收缩，避免文字断行或按钮溢出右侧卡片
+					ui.Row(c).Wrap().GapX(8).GapY(8).AlignItems(ui.Center).Children(func() {
+						ui.Row(c).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
+							ui.Text(c, "地址").FontSize(12).TextColor(t.TextMuted).Shrink(0)
+							ui.TextInput(c.Key("host"), &a.hostInput).Width(110).Placeholder("127.0.0.1")
+						})
+						ui.Row(c).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
+							ui.Text(c, "端口").FontSize(12).TextColor(t.TextMuted).Shrink(0)
+							ui.TextInput(c.Key("port"), &a.portInput).Width(68).Placeholder("11459")
+						})
+						if ui.PrimaryButton(c, "保存并应用").Shrink(0).Clicked() {
+							a.applyNetworkConfig()
+						}
+					})
+
+					a.mu.RLock()
+					autoStart := a.cfg.AutoStartProxy
+					closeTray := a.cfg.CloseToTray
+					a.mu.RUnlock()
+
+					ui.Row(c).Wrap().GapX(16).GapY(6).AlignItems(ui.Center).Children(func() {
+						ui.Row(c).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
+							v := autoStart
+							if ui.Switch(c.Key("autostart"), &v).Changed() {
+								a.mu.Lock()
+								a.cfg.AutoStartProxy = v
+								a.mu.Unlock()
+								a.saveConfigField()
+							}
+							ui.Text(c, "启动时自动开启代理").FontSize(12).Shrink(0)
+						})
+						ui.Row(c).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
+							v := closeTray
+							if ui.Switch(c.Key("closetray"), &v).Changed() {
+								a.mu.Lock()
+								a.cfg.CloseToTray = v
+								a.mu.Unlock()
+								a.saveConfigField()
+							}
+							ui.Text(c, "关闭窗口最小化到托盘").FontSize(12).Shrink(0)
+						})
+					})
 				})
-				ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-					v := closeTray
-					if ui.Switch(c.Key("closetray"), &v).Changed() {
-						a.mu.Lock()
-						a.cfg.CloseToTray = v
-						a.mu.Unlock()
-						a.saveConfigField()
-					}
-					ui.Text(c, "关闭窗口最小化到托盘").FontSize(13)
+
+				ui.Column(c.Key("ov-card-endpoint")).Grow(1).Basis(0).Padding(12).Gap(6).Border(1, t.Border).Radius(8).Children(func() {
+					ui.Text(c, "接入端点（API Key 填入任意文本）").FontSize(13).Bold()
+					ui.Text(c, "端点: "+base+"/v1/chat/completions").FontSize(12).TextColor(t.TextMuted)
+					ui.Text(c, "使用协议类型：Chat Completions")
+					ui.Text(c, "模型列表请求端点："+base+"/v1/models").FontSize(12).TextColor(t.TextMuted)
 				})
 			})
-		})
-
-		base := strings.TrimSuffix(a.baseURL(), "/v1")
-		ui.Column(c).Padding(14).Gap(6).Border(1, t.Border).Radius(8).Children(func() {
-			ui.Text(c, "接入端点（仅放行「模型配置」中已启用的模型，API Key 填任意非空文本）").FontSize(14).Bold()
-			ui.Text(c, "Chat Completions: "+base+"/v1/chat/completions").FontSize(12).TextColor(t.TextMuted)
-			ui.Text(c, "模型列表:          "+base+"/v1/models").FontSize(12).TextColor(t.TextMuted)
 		})
 	})
 }
@@ -819,7 +866,7 @@ func allowSwitchControl(c *ui.Context, t *ui.Theme, key string, enabled *bool) b
 		labelCol = t.Accent
 	}
 	var changed bool
-	ui.Row(c.Key(key+"-wrap")).
+	ui.Row(c.Key(key + "-wrap")).
 		Height(28).
 		Gap(6).
 		AlignItems(ui.Center).
@@ -876,13 +923,6 @@ func styledActionButton(c *ui.Context, t *ui.Theme, key, label string, disabled 
 	}
 	return b.Background(bg).Border(1, border).Children(func() {
 		ui.Text(c, label).FontSize(12).TextColor(fg)
-	})
-}
-
-func metricCard(c *ui.Context, t *ui.Theme, title, value string) {
-	ui.Column(c).Grow(1).Padding(12).Gap(4).Border(1, t.Border).Radius(8).Children(func() {
-		ui.Text(c, title).FontSize(12).TextColor(t.TextMuted)
-		ui.Text(c, value).FontSize(16).Bold()
 	})
 }
 
