@@ -30,7 +30,7 @@ const (
 type TopSort int
 
 const (
-	TopSortNetTokens    TopSort = iota // 按净消耗（新输入 + 缓存写入 + 总输出）
+	TopSortNetTokens    TopSort = iota // 按净消耗（未命中新输入 + 总输出）
 	TopSortTotalContext                // 按总上下文与吞吐体量（含缓存读取）
 )
 
@@ -50,12 +50,11 @@ type TimeBucket struct {
 	Requests         int64
 	SuccessRequests  int64
 	FailedRequests   int64
-	InputTokens      int64
+	InputTokens      int64 // 未命中缓存的新输入
 	OutputTokens     int64
 	TextOutputTokens int64
 	ReasoningTokens  int64
 	CacheReadTokens  int64
-	CacheWriteTokens int64
 	TotalTokens      int64
 	CacheHitRate     float64
 }
@@ -66,19 +65,19 @@ type ModelStat struct {
 	Requests           int64
 	SuccessRequests    int64
 	FailedRequests     int64
-	InputTokens        int64
+	InputTokens        int64 // 未命中缓存的新输入
 	OutputTokens       int64
 	TextOutputTokens   int64
 	ReasoningTokens    int64
 	CacheReadTokens    int64
-	CacheWriteTokens   int64
-	TotalTokens        int64
-	TotalContextTokens int64
-	CacheHitRate       float64
-	AvgContextTokens   float64
-	AvgOutputTokens    float64
-	AvgDurationMs      float64
-	Share              float64 // 占当前筛选下总 Token 比例（总 Token 为 0 时按请求占比）。
+	TotalTokens          int64
+	TotalContextTokens   int64
+	TotalProcessedTokens int64
+	CacheHitRate         float64
+	AvgContextTokens     float64
+	AvgOutputTokens      float64
+	AvgDurationMs        float64
+	Share                float64 // 占当前筛选下总吞吐比例（总吞吐为 0 时按请求占比）。
 }
 
 // ProjectStat 汇总单个项目（工作目录）的用量与健康指标。
@@ -89,12 +88,11 @@ type ProjectStat struct {
 	SuccessRequests    int64
 	FailedRequests     int64
 	SuccessRate        float64
-	InputTokens        int64
+	InputTokens        int64 // 未命中缓存的新输入
 	OutputTokens       int64
 	TextOutputTokens   int64
 	ReasoningTokens    int64
 	CacheReadTokens    int64
-	CacheWriteTokens   int64
 	TotalTokens        int64
 	TotalContextTokens int64
 	ToolCalls          int64
@@ -113,14 +111,13 @@ type TopRequestStat struct {
 	DurationMs         int64
 	ToolCalls          int
 	Success            bool
-	InputTokens        int64
-	CacheWriteTokens   int64
+	InputTokens        int64 // 未命中缓存的新输入
 	CacheReadTokens    int64
 	OutputTokens       int64
 	TextOutputTokens   int64
 	ReasoningTokens    int64
-	NetTokens          int64 // 新输入 + 缓存写入 + 总输出
-	TotalContextTokens int64 // 新输入 + 缓存写入 + 缓存读取 + 总输出
+	NetTokens          int64 // 未命中新输入 + 总输出
+	TotalContextTokens int64 // 总输入上下文（含缓存读取） + 总输出
 }
 
 // ErrorStat 汇总错误/状态码分类统计。
@@ -145,14 +142,13 @@ type Summary struct {
 	StreamRequests  int64
 	StreamRate      float64
 
-	InputTokens          int64
+	InputTokens          int64 // 未命中缓存的新输入
 	OutputTokens         int64
 	TextOutputTokens     int64
 	ReasoningTokens      int64
 	CacheReadTokens      int64
-	CacheWriteTokens     int64
-	TotalTokens          int64 // 净消耗：新输入 + 缓存写入 + 总输出
-	TotalContextTokens   int64 // 总输入上下文：新输入 + 缓存写入 + 缓存读取
+	TotalTokens          int64 // 净消耗：未命中新输入 + 总输出
+	TotalContextTokens   int64 // 总输入上下文：未命中新输入 + 缓存读取
 	TotalProcessedTokens int64 // 全景吞吐：总输入上下文 + 总输出
 	CacheHitRate         float64
 	AvgContextPerReq     float64
@@ -242,17 +238,17 @@ func Aggregate(events []Event, f Filter) Summary {
 			out.StreamRequests++
 		}
 
+		uncachedIn, totalIn := splitInputTokens(ev.InputTokens, ev.CacheReadTokens)
 		textOut, reasoning := splitOutputTokens(ev.OutputTokens, ev.ReasoningTokens)
 		outTotal := textOut + reasoning
-		netTok := ev.InputTokens + ev.CacheWriteTokens + outTotal
-		ctxTok := ev.InputTokens + ev.CacheWriteTokens + ev.CacheReadTokens
+		netTok := uncachedIn + outTotal
+		ctxTok := totalIn
 
-		out.InputTokens += ev.InputTokens
+		out.InputTokens += uncachedIn
 		out.OutputTokens += outTotal
 		out.TextOutputTokens += textOut
 		out.ReasoningTokens += reasoning
 		out.CacheReadTokens += ev.CacheReadTokens
-		out.CacheWriteTokens += ev.CacheWriteTokens
 		out.TotalToolCalls += int64(ev.ToolCalls)
 		durationSum += ev.DurationMs
 		durations = append(durations, ev.DurationMs)
@@ -269,14 +265,14 @@ func Aggregate(events []Event, f Filter) Summary {
 		} else {
 			ms.FailedRequests++
 		}
-		ms.InputTokens += ev.InputTokens
+		ms.InputTokens += uncachedIn
 		ms.OutputTokens += outTotal
 		ms.TextOutputTokens += textOut
 		ms.ReasoningTokens += reasoning
 		ms.CacheReadTokens += ev.CacheReadTokens
-		ms.CacheWriteTokens += ev.CacheWriteTokens
 		ms.TotalTokens += netTok
 		ms.TotalContextTokens += ctxTok
+		ms.TotalProcessedTokens += ctxTok + outTotal
 		modelDurSum[ev.Model] += ev.DurationMs
 
 		// 项目维度
@@ -292,20 +288,19 @@ func Aggregate(events []Event, f Filter) Summary {
 		} else {
 			ps.FailedRequests++
 		}
-		ps.InputTokens += ev.InputTokens
+		ps.InputTokens += uncachedIn
 		ps.OutputTokens += outTotal
 		ps.TextOutputTokens += textOut
 		ps.ReasoningTokens += reasoning
 		ps.CacheReadTokens += ev.CacheReadTokens
-		ps.CacheWriteTokens += ev.CacheWriteTokens
 		ps.TotalTokens += netTok
 		ps.TotalContextTokens += ctxTok
 		ps.ToolCalls += int64(ev.ToolCalls)
 		projDurSum[pkey] += ev.DurationMs
 	}
 
-	out.TotalTokens = out.InputTokens + out.CacheWriteTokens + out.OutputTokens
-	out.TotalContextTokens = out.InputTokens + out.CacheWriteTokens + out.CacheReadTokens
+	out.TotalTokens = out.InputTokens + out.OutputTokens
+	out.TotalContextTokens = out.InputTokens + out.CacheReadTokens
 	out.TotalProcessedTokens = out.TotalContextTokens + out.OutputTokens
 	if out.TotalRequests > 0 {
 		out.SuccessRate = float64(out.SuccessRequests) / float64(out.TotalRequests)
@@ -319,10 +314,10 @@ func Aggregate(events []Event, f Filter) Summary {
 	if out.OutputTokens > 0 {
 		out.InputOutputRatio = float64(out.TotalContextTokens) / float64(out.OutputTokens)
 	}
-	out.CacheHitRate = calcCacheHitRate(out.InputTokens, out.CacheWriteTokens, out.CacheReadTokens)
+	out.CacheHitRate = calcCacheHitRate(out.TotalContextTokens, out.CacheReadTokens)
 
 	out.Buckets = buildBuckets(filtered, f.Range, nowLocal, minTS, maxTS)
-	out.Models = buildModelStats(modelMap, modelDurSum, out.TotalTokens, out.TotalRequests)
+	out.Models = buildModelStats(modelMap, modelDurSum, out.TotalProcessedTokens, out.TotalRequests)
 	out.Projects = buildProjectStats(projMap, projDurSum, out.TotalTokens, out.TotalRequests, f.ProjectSort)
 	out.TopRequests = buildTopRequests(filtered, f.TopSort, 10)
 	out.Errors = buildErrorStats(errMap)
@@ -442,6 +437,7 @@ func buildBuckets(events []Event, r TimeRange, nowLocal, minTS, maxTS time.Time)
 			idx = idxByKey[key]
 		}
 		b := &buckets[idx]
+		uncachedIn, _ := splitInputTokens(ev.InputTokens, ev.CacheReadTokens)
 		textOut, reasoning := splitOutputTokens(ev.OutputTokens, ev.ReasoningTokens)
 		outTotal := textOut + reasoning
 		b.Requests++
@@ -450,21 +446,20 @@ func buildBuckets(events []Event, r TimeRange, nowLocal, minTS, maxTS time.Time)
 		} else {
 			b.FailedRequests++
 		}
-		b.InputTokens += ev.InputTokens
+		b.InputTokens += uncachedIn
 		b.OutputTokens += outTotal
 		b.TextOutputTokens += textOut
 		b.ReasoningTokens += reasoning
 		b.CacheReadTokens += ev.CacheReadTokens
-		b.CacheWriteTokens += ev.CacheWriteTokens
-		b.TotalTokens += ev.InputTokens + ev.CacheWriteTokens + outTotal
+		b.TotalTokens += uncachedIn + outTotal
 	}
 	for i := range buckets {
-		buckets[i].CacheHitRate = calcCacheHitRate(buckets[i].InputTokens, buckets[i].CacheWriteTokens, buckets[i].CacheReadTokens)
+		buckets[i].CacheHitRate = calcCacheHitRate(buckets[i].InputTokens+buckets[i].CacheReadTokens, buckets[i].CacheReadTokens)
 	}
 	return buckets
 }
 
-func buildModelStats(m map[string]*ModelStat, durSum map[string]int64, totalTokens, totalReqs int64) []ModelStat {
+func buildModelStats(m map[string]*ModelStat, durSum map[string]int64, totalProcessedTokens, totalReqs int64) []ModelStat {
 	out := make([]ModelStat, 0, len(m))
 	for k, v := range m {
 		if v.Requests > 0 {
@@ -472,15 +467,18 @@ func buildModelStats(m map[string]*ModelStat, durSum map[string]int64, totalToke
 			v.AvgContextTokens = float64(v.TotalContextTokens) / float64(v.Requests)
 			v.AvgOutputTokens = float64(v.OutputTokens) / float64(v.Requests)
 		}
-		v.CacheHitRate = calcCacheHitRate(v.InputTokens, v.CacheWriteTokens, v.CacheReadTokens)
-		if totalTokens > 0 {
-			v.Share = float64(v.TotalTokens) / float64(totalTokens)
+		v.CacheHitRate = calcCacheHitRate(v.TotalContextTokens, v.CacheReadTokens)
+		if totalProcessedTokens > 0 {
+			v.Share = float64(v.TotalProcessedTokens) / float64(totalProcessedTokens)
 		} else if totalReqs > 0 {
 			v.Share = float64(v.Requests) / float64(totalReqs)
 		}
 		out = append(out, *v)
 	}
 	sort.Slice(out, func(i, j int) bool {
+		if out[i].TotalProcessedTokens != out[j].TotalProcessedTokens {
+			return out[i].TotalProcessedTokens > out[j].TotalProcessedTokens
+		}
 		if out[i].TotalTokens != out[j].TotalTokens {
 			return out[i].TotalTokens > out[j].TotalTokens
 		}
@@ -500,7 +498,7 @@ func buildProjectStats(m map[string]*ProjectStat, durSum map[string]int64, total
 			v.AvgDurationMs = float64(durSum[k]) / float64(v.Requests)
 			v.AvgContextTokens = float64(v.TotalContextTokens) / float64(v.Requests)
 		}
-		v.CacheHitRate = calcCacheHitRate(v.InputTokens, v.CacheWriteTokens, v.CacheReadTokens)
+		v.CacheHitRate = calcCacheHitRate(v.TotalContextTokens, v.CacheReadTokens)
 		if totalTokens > 0 {
 			v.Share = float64(v.TotalTokens) / float64(totalTokens)
 		} else if totalReqs > 0 {
@@ -616,24 +614,17 @@ func splitOutputTokens(outputTokens, reasoningTokens int64) (textTokens, reasoni
 	return outputTokens, reasoningTokens
 }
 
-func calcCacheHitRate(inputTokens, cacheWriteTokens, cacheReadTokens int64) float64 {
-	denom := inputTokens + cacheWriteTokens + cacheReadTokens
-	if denom <= 0 || cacheReadTokens <= 0 {
-		return 0
-	}
-	return float64(cacheReadTokens) / float64(denom)
-}
-
 func buildTopRequests(events []Event, sortBy TopSort, limit int) []TopRequestStat {
 	if len(events) == 0 || limit <= 0 {
 		return nil
 	}
 	out := make([]TopRequestStat, 0, len(events))
 	for _, ev := range events {
+		uncachedIn, totalIn := splitInputTokens(ev.InputTokens, ev.CacheReadTokens)
 		textOut, reasoning := splitOutputTokens(ev.OutputTokens, ev.ReasoningTokens)
 		outTotal := textOut + reasoning
-		net := ev.InputTokens + ev.CacheWriteTokens + outTotal
-		totalCtx := net + ev.CacheReadTokens
+		net := uncachedIn + outTotal
+		totalCtx := totalIn + outTotal
 		out = append(out, TopRequestStat{
 			Timestamp:          ev.Timestamp.In(time.Local),
 			Model:              ev.Model,
@@ -642,8 +633,7 @@ func buildTopRequests(events []Event, sortBy TopSort, limit int) []TopRequestSta
 			DurationMs:         ev.DurationMs,
 			ToolCalls:          ev.ToolCalls,
 			Success:            ev.Success,
-			InputTokens:        ev.InputTokens,
-			CacheWriteTokens:   ev.CacheWriteTokens,
+			InputTokens:        uncachedIn,
 			CacheReadTokens:    ev.CacheReadTokens,
 			OutputTokens:       outTotal,
 			TextOutputTokens:   textOut,

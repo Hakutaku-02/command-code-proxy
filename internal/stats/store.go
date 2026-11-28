@@ -24,13 +24,12 @@ type Event struct {
 	Status           int       `json:"status"`
 	Success          bool      `json:"success"`
 	DurationMs       int64     `json:"duration_ms"`
-	InputTokens      int64     `json:"input_tokens"`
-	OutputTokens     int64     `json:"output_tokens"`
-	CacheReadTokens  int64     `json:"cache_read_tokens"`
-	CacheWriteTokens int64     `json:"cache_write_tokens,omitempty"`
-	ReasoningTokens  int64     `json:"reasoning_tokens,omitempty"`
-	ToolCalls        int       `json:"tool_calls"`
-	Error            string    `json:"error,omitempty"`
+	InputTokens     int64     `json:"input_tokens"`
+	OutputTokens    int64     `json:"output_tokens"`
+	CacheReadTokens int64     `json:"cache_read_tokens"`
+	ReasoningTokens int64     `json:"reasoning_tokens,omitempty"`
+	ToolCalls       int       `json:"tool_calls"`
+	Error           string    `json:"error,omitempty"`
 }
 
 // Store 线程安全地管理历史与实时请求事件，并以追加方式落盘到 JSONL 文件。
@@ -190,9 +189,6 @@ func normalizeEvent(ev *Event) {
 	if ev.CacheReadTokens < 0 {
 		ev.CacheReadTokens = 0
 	}
-	if ev.CacheWriteTokens < 0 {
-		ev.CacheWriteTokens = 0
-	}
 	if ev.ReasoningTokens < 0 {
 		ev.ReasoningTokens = 0
 	}
@@ -216,4 +212,25 @@ func NormalizeProject(raw string) (workingDir, project string) {
 		return dir, cleaned[idx+1:]
 	}
 	return dir, cleaned
+}
+
+// splitInputTokens 按 OpenAI Chat Completions 语义拆分总输入（已包含缓存读取）与未命中新输入。
+func splitInputTokens(inputTokens, cacheReadTokens int64) (uncachedInput, totalInput int64) {
+	if inputTokens < 0 {
+		inputTokens = 0
+	}
+	if cacheReadTokens < 0 {
+		cacheReadTokens = 0
+	}
+	if cacheReadTokens > inputTokens {
+		return 0, cacheReadTokens
+	}
+	return inputTokens - cacheReadTokens, inputTokens
+}
+
+func calcCacheHitRate(totalInputTokens, cacheReadTokens int64) float64 {
+	if totalInputTokens <= 0 || cacheReadTokens <= 0 {
+		return 0
+	}
+	return float64(cacheReadTokens) / float64(totalInputTokens)
 }

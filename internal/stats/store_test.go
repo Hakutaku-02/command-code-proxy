@@ -133,7 +133,7 @@ func TestAggregateRangesModelsProjectsAndHealth(t *testing.T) {
 	if len(today.Buckets) != 24 {
 		t.Fatalf("expected 24 hourly buckets, got %d", len(today.Buckets))
 	}
-	if today.Buckets[14].InputTokens != 200 || today.Buckets[15].FailedRequests != 1 {
+	if today.Buckets[14].InputTokens != 100 || today.Buckets[14].CacheReadTokens != 100 || today.Buckets[14].CacheHitRate != 0.5 || today.Buckets[15].FailedRequests != 1 {
 		t.Fatalf("unexpected hourly bucket values: h14=%+v h15=%+v", today.Buckets[14], today.Buckets[15])
 	}
 	if len(today.Errors) != 1 || today.Errors[0].Label != "502 上游通信异常" {
@@ -148,12 +148,12 @@ func TestAggregateRangesModelsProjectsAndHealth(t *testing.T) {
 	if len(week.Projects) != 2 {
 		t.Fatalf("expected 2 normalized projects in 7d, got %d: %+v", len(week.Projects), week.Projects)
 	}
-	if week.Projects[0].Project != "alpha" || week.Projects[0].Requests != 2 || week.Projects[0].TotalTokens != 650 {
+	// alpha: uncached=(100+100)=200, output=150 -> net TotalTokens = 350
+	if week.Projects[0].Project != "alpha" || week.Projects[0].Requests != 2 || week.Projects[0].TotalTokens != 350 {
 		t.Fatalf("unexpected top project: %+v", week.Projects[0])
 	}
-	// alpha: cache=300, input=500 -> hit rate = 300/800 = 0.375
-	if week.CacheHitRate < 0.31 || week.CacheHitRate > 0.36 {
-		// total across week: input = 200+40+300 = 540, cache = 300 -> 300/840 = 0.3571
+	// total across week: totalInput = 200+40+300 = 540, cache = 300 -> 300/540 = 0.5556
+	if week.CacheHitRate < 0.55 || week.CacheHitRate > 0.56 {
 		t.Fatalf("unexpected 7d cache hit rate: %v", week.CacheHitRate)
 	}
 
@@ -174,7 +174,7 @@ func TestAggregateOverview24h7dAndHeatmap(t *testing.T) {
 			Timestamp:       now.Add(-2 * time.Hour), // 07:30 today
 			Model:           "deepseek/deepseek-v4.1-flash",
 			Success:         true,
-			InputTokens:     400,
+			InputTokens:     1000, // 总输入（含 600 缓存读取）
 			OutputTokens:    100,
 			CacheReadTokens: 600,
 		},
@@ -190,7 +190,7 @@ func TestAggregateOverview24h7dAndHeatmap(t *testing.T) {
 			Timestamp:       now.AddDate(0, 0, -4), // 4 days ago (within 7d, outside 24h)
 			Model:           "deepseek/deepseek-v4.1-flash",
 			Success:         true,
-			InputTokens:     500,
+			InputTokens:     1000, // 总输入（含 500 缓存读取）
 			OutputTokens:    200,
 			CacheReadTokens: 500,
 		},
@@ -198,7 +198,7 @@ func TestAggregateOverview24h7dAndHeatmap(t *testing.T) {
 			Timestamp:       now.AddDate(0, 0, -20), // 20 days ago (within 30d heatmap, outside 7d)
 			Model:           "deepseek/deepseek-v4.1-flash",
 			Success:         true,
-			InputTokens:     1000,
+			InputTokens:     1000, // 总输入（含 200 缓存读取）
 			OutputTokens:    300,
 			CacheReadTokens: 200,
 		},
@@ -215,29 +215,29 @@ func TestAggregateOverview24h7dAndHeatmap(t *testing.T) {
 	if ov24.Requests != 2 || ov24.SuccessRequests != 1 || ov24.FailedRequests != 1 {
 		t.Fatalf("unexpected 24h requests: %+v", ov24)
 	}
-	if ov24.InputTokens != 500 || ov24.OutputTokens != 100 || ov24.TotalTokens != 600 || ov24.CacheReadTokens != 600 {
+	if ov24.InputTokens != 1100 || ov24.OutputTokens != 100 || ov24.TotalTokens != 1200 || ov24.CacheReadTokens != 600 {
 		t.Fatalf("unexpected 24h tokens: %+v", ov24)
 	}
-	// cache hit rate: 600 / (500 + 600) = 0.5454...
+	// cache hit rate: 600 / 1100 = 0.5454...
 	if ov24.CacheHitRate < 0.54 || ov24.CacheHitRate > 0.55 {
 		t.Fatalf("unexpected 24h cache hit rate: %v", ov24.CacheHitRate)
 	}
-	if len(ov24.Trend) != 24 || ov24.Trend[23].Label != "09:00" || ov24.Trend[21].TotalTokens != 500 {
+	if len(ov24.Trend) != 24 || ov24.Trend[23].Label != "09:00" || ov24.Trend[21].TotalTokens != 1100 {
 		t.Fatalf("unexpected 24h trend buckets: len=%d last=%+v h07=%+v", len(ov24.Trend), ov24.Trend[23], ov24.Trend[21])
 	}
 	if len(ov24.Heatmap) != 30 {
 		t.Fatalf("expected 30 heatmap days, got %d", len(ov24.Heatmap))
 	}
-	// 30d total = 500 + 100 + 700 + 1300 = 2600, max = 1300 (from -20d)
-	if ov24.HeatmapTotalTokens != 2600 || ov24.HeatmapMaxTokens != 1300 {
+	// 30d total = 1100 + 100 + 1200 + 1300 = 3700, max = 1300 (from -20d)
+	if ov24.HeatmapTotalTokens != 3700 || ov24.HeatmapMaxTokens != 1300 {
 		t.Fatalf("unexpected 30d heatmap totals: total=%d max=%d", ov24.HeatmapTotalTokens, ov24.HeatmapMaxTokens)
 	}
 
 	ov7 := AggregateOverview(events, Overview7Days, now)
-	if ov7.Requests != 3 || ov7.InputTokens != 1000 || ov7.OutputTokens != 300 || ov7.CacheReadTokens != 1100 {
+	if ov7.Requests != 3 || ov7.InputTokens != 2100 || ov7.OutputTokens != 300 || ov7.CacheReadTokens != 1100 {
 		t.Fatalf("unexpected 7d summary: %+v", ov7)
 	}
-	if len(ov7.Trend) != 7 || ov7.Trend[6].Label != "11-28" || ov7.Trend[6].TotalTokens != 500 {
+	if len(ov7.Trend) != 7 || ov7.Trend[6].Label != "11-28" || ov7.Trend[6].TotalTokens != 1100 {
 		t.Fatalf("unexpected 7d trend buckets: len=%d today=%+v", len(ov7.Trend), ov7.Trend[6])
 	}
 }
@@ -253,38 +253,40 @@ func TestAggregateTokenBreakdownTopRequestsAndLegacyCompat(t *testing.T) {
 			Project:         "alpha",
 			Success:         true,
 			DurationMs:      300,
-			InputTokens:     500,
+			InputTokens:     8500, // 总输入（未命中 500 + 缓存读取 8000）
 			OutputTokens:    200,
 			CacheReadTokens: 8000,
 			ToolCalls:       1,
 		},
 		{
-			// 含缓存写入与思考输出（净消耗更大）
-			Timestamp:        now.Add(-1 * time.Hour),
-			Model:            "xiaomi/mimo-v2.6-pro",
-			WorkingDir:       `D:\Work\beta`,
-			Project:          "beta",
-			Success:          true,
-			DurationMs:       900,
-			InputTokens:      1200,
-			CacheWriteTokens: 1500,
-			CacheReadTokens:  300,
-			OutputTokens:     1000,
-			ReasoningTokens:  600,
-			ToolCalls:        4,
+			// 含思考输出、低缓存命中（净消耗更大）
+			Timestamp:       now.Add(-1 * time.Hour),
+			Model:           "xiaomi/mimo-v2.6-pro",
+			WorkingDir:      `D:\Work\beta`,
+			Project:         "beta",
+			Success:         true,
+			DurationMs:      900,
+			InputTokens:     1500, // 总输入（未命中 1200 + 缓存读取 300）
+			CacheReadTokens: 300,
+			OutputTokens:    1000,
+			ReasoningTokens: 600,
+			ToolCalls:       4,
 		},
 	}
 
 	netSum := Aggregate(events, Filter{Range: RangeToday, TopSort: TopSortNetTokens, Now: now})
-	if netSum.TextOutputTokens != 600 || netSum.ReasoningTokens != 600 || netSum.CacheWriteTokens != 1500 {
-		t.Fatalf("unexpected output/write breakdown: text=%d reason=%d write=%d",
-			netSum.TextOutputTokens, netSum.ReasoningTokens, netSum.CacheWriteTokens)
+	if netSum.TextOutputTokens != 600 || netSum.ReasoningTokens != 600 || netSum.InputTokens != 1700 {
+		t.Fatalf("unexpected token breakdown: uncached=%d text=%d reason=%d",
+			netSum.InputTokens, netSum.TextOutputTokens, netSum.ReasoningTokens)
 	}
-	// total context = (500+1200) + 1500 + (8000+300) = 11500; output = 1200 -> ratio = 11500/1200
-	if netSum.TotalContextTokens != 11500 || netSum.TotalTokens != 4400 {
-		t.Fatalf("unexpected totals: ctx=%d net=%d", netSum.TotalContextTokens, netSum.TotalTokens)
+	// total context = 8500 + 1500 = 10000; net = (500+1200) + 1200 = 2900; output = 1200 -> ratio = 10000/1200
+	if netSum.TotalContextTokens != 10000 || netSum.TotalTokens != 2900 || netSum.TotalProcessedTokens != 11200 {
+		t.Fatalf("unexpected totals: ctx=%d net=%d proc=%d", netSum.TotalContextTokens, netSum.TotalTokens, netSum.TotalProcessedTokens)
 	}
-	if netSum.InputOutputRatio < 9.5 || netSum.InputOutputRatio > 9.7 {
+	if netSum.CacheHitRate < 0.829 || netSum.CacheHitRate > 0.831 {
+		t.Fatalf("unexpected cache hit rate: %v", netSum.CacheHitRate)
+	}
+	if netSum.InputOutputRatio < 8.3 || netSum.InputOutputRatio > 8.4 {
 		t.Fatalf("unexpected input/output ratio: %v", netSum.InputOutputRatio)
 	}
 	if len(netSum.TopRequests) != 2 || netSum.TopRequests[0].Model != "xiaomi/mimo-v2.6-pro" {
@@ -295,7 +297,27 @@ func TestAggregateTokenBreakdownTopRequestsAndLegacyCompat(t *testing.T) {
 	if len(ctxSum.TopRequests) != 2 || ctxSum.TopRequests[0].Model != "deepseek/deepseek-v4.1-flash" {
 		t.Fatalf("expected deepseek first in TopSortTotalContext, got %+v", ctxSum.TopRequests)
 	}
-	if netSum.Models[0].CacheHitRate < 0.09 {
-		t.Fatalf("expected per-model cache hit rate populated, got %+v", netSum.Models)
+	// 模型排行按总吞吐降序：deepseek (8700) 排在 mimo (2500) 之前
+	if len(netSum.Models) != 2 || netSum.Models[0].Model != "deepseek/deepseek-v4.1-flash" || netSum.Models[0].TotalProcessedTokens != 8700 {
+		t.Fatalf("expected deepseek first by TotalProcessedTokens, got %+v", netSum.Models)
+	}
+	if netSum.Models[0].CacheHitRate < 0.94 || netSum.Models[0].CacheHitRate > 0.942 || netSum.Models[0].Share < 0.77 || netSum.Models[0].Share > 0.78 {
+		t.Fatalf("unexpected deepseek model stats: %+v", netSum.Models[0])
+	}
+	if netSum.Models[1].CacheHitRate < 0.19 || netSum.Models[1].CacheHitRate > 0.21 {
+		t.Fatalf("expected mimo cache hit rate 0.20, got %+v", netSum.Models[1])
+	}
+
+	// 异常/脏数据兜底：若 CacheReadTokens > InputTokens，未命中新输入应钳制为 0，命中率不超过 100%
+	dirtySum := Aggregate([]Event{{
+		Timestamp:       now,
+		Model:           "deepseek/deepseek-v4.1-flash",
+		Success:         true,
+		InputTokens:     100,
+		CacheReadTokens: 300,
+		OutputTokens:    50,
+	}}, Filter{Range: RangeToday, Now: now})
+	if dirtySum.InputTokens != 0 || dirtySum.TotalContextTokens != 300 || dirtySum.CacheHitRate != 1.0 {
+		t.Fatalf("unexpected dirty-data clamp: %+v", dirtySum)
 	}
 }

@@ -109,15 +109,17 @@ func AggregateOverview(events []Event, r OverviewRange, now time.Time) OverviewS
 			continue
 		}
 
+		_, totalIn := splitInputTokens(ev.InputTokens, ev.CacheReadTokens)
+
 		// 热力图：按本地自然日匹配最近 30 天
 		dayKey := ts.Format("2006-01-02")
 		if idx, ok := heatmapIdx[dayKey]; ok {
 			hd := &out.Heatmap[idx]
 			hd.Requests++
-			hd.InputTokens += ev.InputTokens
+			hd.InputTokens += totalIn
 			hd.OutputTokens += ev.OutputTokens
 			hd.CacheReadTokens += ev.CacheReadTokens
-			tok := ev.InputTokens + ev.OutputTokens
+			tok := totalIn + ev.OutputTokens
 			hd.TotalTokens += tok
 			out.HeatmapTotalTokens += tok
 		}
@@ -132,7 +134,7 @@ func AggregateOverview(events []Event, r OverviewRange, now time.Time) OverviewS
 		} else {
 			out.FailedRequests++
 		}
-		out.InputTokens += ev.InputTokens
+		out.InputTokens += totalIn
 		out.OutputTokens += ev.OutputTokens
 		out.CacheReadTokens += ev.CacheReadTokens
 
@@ -150,17 +152,15 @@ func AggregateOverview(events []Event, r OverviewRange, now time.Time) OverviewS
 			} else {
 				tb.FailedRequests++
 			}
-			tb.InputTokens += ev.InputTokens
+			tb.InputTokens += totalIn
 			tb.OutputTokens += ev.OutputTokens
 			tb.CacheReadTokens += ev.CacheReadTokens
-			tb.TotalTokens += ev.InputTokens + ev.OutputTokens
+			tb.TotalTokens += totalIn + ev.OutputTokens
 		}
 	}
 
 	out.TotalTokens = out.InputTokens + out.OutputTokens
-	if denom := out.InputTokens + out.CacheReadTokens; denom > 0 {
-		out.CacheHitRate = float64(out.CacheReadTokens) / float64(denom)
-	}
+	out.CacheHitRate = calcCacheHitRate(out.InputTokens, out.CacheReadTokens)
 	for _, hd := range out.Heatmap {
 		if hd.TotalTokens > out.HeatmapMaxTokens {
 			out.HeatmapMaxTokens = hd.TotalTokens
