@@ -48,7 +48,7 @@ func (a *GatewayApp) viewStatsTab(c *ui.Context, t *ui.Theme) {
 		a.viewStatsToolbar(c, t, summary)
 
 		if summary.TotalRequests == 0 && len(summary.ProjectOptions) == 0 {
-			ui.Column(c).Grow(1).Center().Gap(8).Children(func() {
+			ui.Column(c).Grow(1).Center().Gap(8).Padding(0, scrollTrackGutter, 0, 0).Children(func() {
 				ui.Text(c, "暂无经过网关的 AI 请求统计").FontSize(15).Bold()
 				ui.Text(c, "开启代理并接入 "+a.baseURL()+" 后，将自动持久化记录每次请求的 Token、模型、耗时与项目归属").
 					FontSize(12).TextColor(t.TextMuted)
@@ -57,7 +57,7 @@ func (a *GatewayApp) viewStatsTab(c *ui.Context, t *ui.Theme) {
 		}
 
 		ui.Scroll(c.Key("stats-scroll")).Grow(1).Children(func() {
-			ui.Column(c).Gap(12).Padding(0, 4, 8, 0).Children(func() {
+			ui.Column(c).Gap(12).Padding(0, scrollTrackGutter, 8, 0).Children(func() {
 				a.viewTokenBreakdownOverview(c, t, summary)
 				a.viewTokenTrendCard(c, t, summary)
 				a.viewModelsBreakdownCard(c, t, summary)
@@ -70,7 +70,7 @@ func (a *GatewayApp) viewStatsTab(c *ui.Context, t *ui.Theme) {
 }
 
 func (a *GatewayApp) viewStatsToolbar(c *ui.Context, t *ui.Theme, summary stats.Summary) {
-	ui.Row(c).Wrap().GapX(8).GapY(8).AlignItems(ui.Center).Children(func() {
+	ui.Row(c).Wrap().GapX(8).GapY(8).Padding(0, scrollTrackGutter, 0, 0).AlignItems(ui.Center).Children(func() {
 		ui.Segmented(c.Key("stats-range"), &a.statsRangeIdx, "今天", "近 7 天", "近 30 天", "全部")
 
 		const allProjectsLabel = "全部项目"
@@ -107,10 +107,10 @@ func (a *GatewayApp) viewStatsToolbar(c *ui.Context, t *ui.Theme, summary stats.
 					a.statsConfirmClear = false
 					if a.statsStore != nil {
 						if err := a.statsStore.Clear(); err != nil {
-							a.setNotice("清空统计失败: "+err.Error(), true)
+							a.setTabNotice(tabStats, "清空统计失败: "+err.Error(), true)
 						} else {
 							a.statsProjectDir = ""
-							a.setNotice("已清空全部历史统计数据", false)
+							a.setTabNotice(tabStats, "已清空全部历史统计数据", false)
 						}
 					}
 				}
@@ -548,7 +548,7 @@ func (a *GatewayApp) viewModelsBreakdownCard(c *ui.Context, t *ui.Theme, s stats
 				ui.Row(c).Wrap().GapX(8).GapY(4).AlignItems(ui.Center).Children(func() {
 					ui.Text(c, m.Model).FontSize(12).Bold().Shrink(0)
 					if m.TotalContextTokens > 0 {
-						ui.Badge(c, fmt.Sprintf("命中 %.1f%%", m.CacheHitRate*100)).TextColor(t.Warning)
+						pillBadge(c, fmt.Sprintf("命中 %.1f%%", m.CacheHitRate*100), t.Warning)
 					}
 					ui.Spacer(c)
 					ui.Textf(c, "%d 次 · 总吞吐 %s (%.1f%%) · 净消耗 %s · 单次均 %s · 均耗时 %s",
@@ -649,10 +649,10 @@ func (a *GatewayApp) viewProjectsCard(c *ui.Context, t *ui.Theme, s stats.Summar
 						ui.Text(c, truncateMiddle(proj.WorkingDir, 36)).FontSize(11).TextColor(t.TextMuted)
 					}
 					if isSelected {
-						ui.Badge(c, "已筛选").TextColor(t.Accent)
+						pillBadge(c, "已筛选", t.Accent)
 					}
 					if proj.TotalContextTokens > 0 {
-						ui.Badge(c, fmt.Sprintf("命中 %.1f%%", proj.CacheHitRate*100)).TextColor(t.Warning)
+						pillBadge(c, fmt.Sprintf("命中 %.1f%%", proj.CacheHitRate*100), t.Warning)
 					}
 					ui.Spacer(c)
 					ui.Textf(c, "%d 次 · 单次均 %s · 工具 %d 次 · 均耗时 %s",
@@ -702,12 +702,12 @@ func (a *GatewayApp) viewTopRequestsCard(c *ui.Context, t *ui.Theme, s stats.Sum
 
 			ui.Column(c.Key(fmt.Sprintf("topreq-%d", i))).Padding(8).Gap(4).Border(1, t.Border).Radius(6).Children(func() {
 				ui.Row(c).Wrap().GapX(8).GapY(4).AlignItems(ui.Center).Children(func() {
-					ui.Badge(c, fmt.Sprintf("#%d", i+1)).TextColor(t.TextMuted)
+					pillBadge(c, fmt.Sprintf("#%d", i+1), t.TextMuted)
 					ui.Text(c, tr.Timestamp.Format("01-02 15:04")).FontSize(11).TextColor(t.TextMuted).Shrink(0)
 					ui.Text(c, tr.Project).FontSize(12).Bold().Shrink(0)
 					ui.Text(c, tr.Model).FontSize(12).TextColor(t.TextMuted).Shrink(0)
 					if !tr.Success {
-						ui.Badge(c, "失败").TextColor(t.Danger)
+						pillBadge(c, "失败", t.Danger)
 					}
 					ui.Spacer(c)
 					ui.Text(c, valLabel).FontSize(12).Bold().TextColor(valCol).Shrink(0)
@@ -741,7 +741,7 @@ func (a *GatewayApp) viewCompactHealthBar(c *ui.Context, t *ui.Theme, s stats.Su
 			limit := min(len(s.Errors), 3)
 			for i := 0; i < limit; i++ {
 				e := s.Errors[i]
-				ui.Badge(c, fmt.Sprintf("%s ×%d", e.Label, e.Count)).TextColor(t.Danger)
+				pillBadge(c, fmt.Sprintf("%s ×%d", e.Label, e.Count), t.Danger)
 			}
 		}
 	})

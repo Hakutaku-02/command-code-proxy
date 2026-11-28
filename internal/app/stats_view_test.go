@@ -1,7 +1,10 @@
 package app
 
 import (
+	"context"
 	"encoding/json"
+	"math"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -576,5 +579,222 @@ func TestModelBreakdownBarFollowsTotalProcessedOrder(t *testing.T) {
 	}
 	if !hasCacheRead {
 		t.Fatalf("expected model bar to include 缓存读取 segment, got %+v", seg0)
+	}
+}
+
+func TestHeaderAlignmentAccountBadgeStatusBarAndTabScopedNotices(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen ephemeral port: %v", err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+
+	app := newTestGatewayApp(t, false)
+	app.tab = tabModels
+	app.cfg.Port = port
+	app.srv = proxy.NewServer(app.store, app.client, app.catalog, app.cfg, nil)
+	app.clipboardWriter = func(string) {}
+	defer func() { _ = app.srv.Stop(context.Background()) }()
+
+	tt := ui.NewTester(app.view, 980, 700)
+
+	// 1. 标题「Command Code 本地网关」与「复制地址」「启动代理」按钮水平中心对齐，未登录展示橙色账号徽章，状态栏为「已停止」
+	titleR, okT := tt.Find("Command Code 本地网关")
+	copyR, okC := tt.Find("复制地址")
+	startR, okS := tt.Find("启动代理")
+	if !okT || !okC || !okS {
+		t.Fatalf("expected header controls visible: title=%v copy=%v start=%v", okT, okC, okS)
+	}
+	titleMid := titleR.Y + titleR.H/2
+	if math.Abs(float64(copyR.Y+copyR.H/2-titleMid)) > 4 || math.Abs(float64(startR.Y+startR.H/2-titleMid)) > 4 {
+		t.Fatalf("expected header buttons vertically aligned with title: title=%+v copy=%+v start=%+v", titleR, copyR, startR)
+	}
+	if _, ok := tt.Find("未登录 · 请前往账号页"); !ok {
+		t.Fatal("expected unauthenticated account badge")
+	}
+	if _, ok := tt.Find("已停止"); !ok {
+		t.Fatal("expected 已停止 status badge")
+	}
+
+	// 2. 启动代理（无账号）->「运行中 · 未登录账号」，不生成旧「持续监听」notice
+	if err := tt.Click("启动代理"); err != nil {
+		t.Fatalf("click 启动代理: %v", err)
+	}
+	if _, ok := tt.Find("运行中 · 未登录账号"); !ok {
+		t.Fatal("expected 运行中 · 未登录账号 status badge")
+	}
+	if _, ok := tt.Find("代理已在 " + app.baseURL() + " 持续监听"); ok {
+		t.Fatal("legacy persistent-listening notice should be removed")
+	}
+
+	// 3. 添加并启用账号 -> 账号胶囊切换为「Tester」，状态栏切换为「运行中」
+	if err := app.store.Upsert(accounts.Account{
+		UserID:   "u-test",
+		UserName: "Tester",
+		APIKey:   "sk-test",
+	}, true); err != nil {
+		t.Fatalf("Upsert account: %v", err)
+	}
+	tt.Frame()
+	curAccLabelR, okCurLbl := tt.Find("当前账号")
+	hdrBadgeTextR, ok := tt.Find("Tester")
+	if !okCurLbl || !ok {
+		t.Fatalf("expected active account label and badge Tester: lbl=%v badge=%v", okCurLbl, ok)
+	}
+	if math.Abs(float64((curAccLabelR.Y+curAccLabelR.H/2)-(hdrBadgeTextR.Y+hdrBadgeTextR.H/2))) > 2 {
+		t.Fatalf("expected 当前账号 and Tester badge vertically centered: lbl=%+v badge=%+v", curAccLabelR, hdrBadgeTextR)
+	}
+	if _, ok := tt.Find("运行中"); !ok {
+		t.Fatal("expected 运行中 status badge after login")
+	}
+
+	// 4. 异常状态展示「监听异常」
+	app.setProxyErr("启动代理失败: 端口被占用")
+	tt.Frame()
+	if _, ok := tt.Find("监听异常"); !ok {
+		t.Fatal("expected 监听异常 badge when proxyErr set")
+	}
+	app.setProxyErr("")
+	tt.Frame()
+
+	// 5. 页面级 notice 隔离与切页即清：模型页复制 ID -> 仅模型页可见 -> 切到概览页即清空 -> 切回模型页不再出现
+	if err := tt.Click("复制 ID"); err != nil {
+		t.Fatalf("click 复制 ID: %v", err)
+	}
+	if _, ok := tt.Find("已复制模型 ID: deepseek/deepseek-v4.1-flash"); !ok {
+		t.Fatal("expected model copy notice on 模型配置 tab")
+	}
+	// 跨页后台提示（账号页）不得串台到模型页
+	app.setTabNotice(tabAccounts, "已添加并启用账号: Hidden", false)
+	tt.Frame()
+	if _, ok := tt.Find("已添加并启用账号: Hidden"); ok {
+		t.Fatal("accounts tab notice must not render on models tab")
+	}
+	// 切到概览页再切回模型页，原模型页提示应已清空
+	if err := tt.Click("概览与设置"); err != nil {
+		t.Fatalf("switch to 概览与设置: %v", err)
+	}
+	if _, ok := tt.Find("已复制模型 ID: deepseek/deepseek-v4.1-flash"); ok {
+		t.Fatal("models notice should not leak into overview tab")
+	}
+	if err := tt.Click("模型配置"); err != nil {
+		t.Fatalf("switch back to 模型配置: %v", err)
+	}
+	if _, ok := tt.Find("已复制模型 ID: deepseek/deepseek-v4.1-flash"); ok {
+		t.Fatal("old models notice should be cleared after switching tabs")
+	}
+
+	// 6. 顶部「复制地址」按钮在当前页面显示提示，切走同样清空
+	if err := tt.Click("复制地址"); err != nil {
+		t.Fatalf("click 复制地址: %v", err)
+	}
+	copyNotice := "已复制接口地址: " + app.baseURL()
+	if _, ok := tt.Find(copyNotice); !ok {
+		t.Fatalf("expected %q on current tab", copyNotice)
+	}
+	if err := tt.Click("请求日志"); err != nil {
+		t.Fatalf("switch to 请求日志: %v", err)
+	}
+	if _, ok := tt.Find(copyNotice); ok {
+		t.Fatal("copy address notice should clear on tab switch")
+	}
+
+	// 7. 滚动容器右移出卡片外侧留白，工具栏右侧按钮与顶部「停止代理」右边界对齐
+	stopR, okStop := tt.Find("停止代理")
+	clearLogR, okLog := tt.Find("清空日志")
+	if !okStop || !okLog {
+		t.Fatalf("expected 停止代理 and 清空日志 buttons: stop=%v log=%v", okStop, okLog)
+	}
+	if math.Abs(float64((stopR.X+stopR.W)-(clearLogR.X+clearLogR.W))) > 2 {
+		t.Fatalf("expected 清空日志 right edge aligned with 停止代理: stop=%+v log=%+v", stopR, clearLogR)
+	}
+	if err := tt.Click("数据统计"); err != nil {
+		t.Fatalf("switch to 数据统计: %v", err)
+	}
+	clearStatsR, okStats := tt.Find("清空统计")
+	if !okStats {
+		t.Fatal("expected 清空统计 button")
+	}
+	if math.Abs(float64((stopR.X+stopR.W)-(clearStatsR.X+clearStatsR.W))) > 2 {
+		t.Fatalf("expected 清空统计 right edge aligned with 停止代理: stop=%+v stats=%+v", stopR, clearStatsR)
+	}
+
+	// 8. 账号卡片采用方案 A 两行头部与三列配额仪表板：
+	//    第一行：账号大标题与右侧紧凑操作按钮垂直居中；
+	//    第二行：邮箱、订阅徽章与「当前使用」徽章统一字号水平对齐；
+	//    分割线下方：月度额度、5 小时配额、周配额三列并排显示。
+	if err := tt.Click("账号与配额"); err != nil {
+		t.Fatalf("switch to 账号与配额: %v", err)
+	}
+	if err := app.store.Upsert(accounts.Account{
+		UserID:   "u-second",
+		UserName: "SecondAcc",
+		Email:    "second@example.com",
+		APIKey:   "sk-second",
+	}, false); err != nil {
+		t.Fatalf("Upsert second account: %v", err)
+	}
+	app.mu.Lock()
+	app.quotas["u-test"] = cc.QuotaInfo{
+		Plan:           "Go-v1 订阅",
+		HasMonthly:     true,
+		MonthlyCredits: 6.39,
+		MonthlyCap:     10,
+		MonthlyRatio:   0.639,
+		HasFiveHour:    true,
+		FiveHourCap:    3.0,
+		FiveHourUsed:   0.0,
+		FiveHourRatio:  0.99,
+		HasWeekly:      true,
+		WeeklyCap:      6.0,
+		WeeklyUsed:     1.4,
+		WeeklyRatio:    0.77,
+		WeeklyResetAt:  time.Now().Add(4*24*time.Hour + 23*time.Hour).Unix(),
+	}
+	app.mu.Unlock()
+	tt.Frame()
+
+	secNameR, okName := tt.Find("SecondAcc")
+	secEmailR, okMail := tt.Find("second@example.com")
+	useBtnR, okUse := tt.Find("设为当前")
+	if !okName || !okMail || !okUse {
+		t.Fatalf("expected account card elements visible: name=%v mail=%v use=%v", okName, okMail, okUse)
+	}
+	if useBtnR.H > 25 {
+		t.Fatalf("expected compact action button height <= 25, got %v", useBtnR.H)
+	}
+	useMid := useBtnR.Y + useBtnR.H/2
+	if math.Abs(float64(secNameR.Y+secNameR.H/2-useMid)) > 4 {
+		t.Fatalf("expected account title vertically centered with compact button: name=%+v btn=%+v", secNameR, useBtnR)
+	}
+	if secEmailR.Y <= secNameR.Y+secNameR.H {
+		t.Fatalf("expected email on second row below title: name=%+v mail=%+v", secNameR, secEmailR)
+	}
+
+	planBadgeR, okPlan := tt.Find("Go-v1 订阅")
+	activeBadgeR, okActBadge := tt.Find("当前使用")
+	refreshBtnR, okRefresh := tt.Find("刷新配额")
+	if !okPlan || !okActBadge || !okRefresh {
+		t.Fatalf("expected plan badge, 当前使用 badge and 刷新配额 button: plan=%v badge=%v btn=%v", okPlan, okActBadge, okRefresh)
+	}
+	if activeBadgeR.Y <= refreshBtnR.Y+refreshBtnR.H {
+		t.Fatalf("expected 当前使用 badge on second header row below action buttons: badge=%+v btn=%+v", activeBadgeR, refreshBtnR)
+	}
+	if math.Abs(float64((planBadgeR.Y+planBadgeR.H/2)-(activeBadgeR.Y+activeBadgeR.H/2))) > 2 {
+		t.Fatalf("expected plan and active badges vertically aligned on second row: plan=%+v active=%+v", planBadgeR, activeBadgeR)
+	}
+
+	monthlyR, okM := tt.Find("月度额度")
+	fiveR, okH := tt.Find("5 小时配额")
+	weeklyR, okW := tt.Find("周配额")
+	if !okM || !okH || !okW {
+		t.Fatalf("expected 3 quota columns visible: m=%v h=%v w=%v", okM, okH, okW)
+	}
+	if math.Abs(float64(monthlyR.Y-fiveR.Y)) > 2 || math.Abs(float64(fiveR.Y-weeklyR.Y)) > 2 {
+		t.Fatalf("expected 3 quota columns aligned horizontally: m=%+v h=%+v w=%+v", monthlyR, fiveR, weeklyR)
+	}
+	if !(monthlyR.X < fiveR.X && fiveR.X < weeklyR.X) {
+		t.Fatalf("expected 3 quota columns ordered left-to-right: m=%+v h=%+v w=%+v", monthlyR, fiveR, weeklyR)
 	}
 }

@@ -27,6 +27,19 @@ import (
 	"cmdc-proxy/internal/stats"
 )
 
+const (
+	tabOverview = 0
+	tabStats    = 1
+	tabModels   = 2
+	tabAccounts = 3
+	tabLogs     = 4
+
+	// 外层右边距让出 14px 给 ui.Scroll（滚动条宽 12px），非滚动区与滚动内容右边界内缩 14px，
+	// 从而让滚动条右移至外侧留白区，不与卡片右边框重合且上下边界依然与标题按钮对齐。
+	windowEdgePadding = 18
+	scrollTrackGutter = 14
+)
+
 // GatewayApp 持有桌面窗口、托盘、配置、模型目录、账号与代理服务运行时状态。
 type GatewayApp struct {
 	configDir  string
@@ -53,6 +66,8 @@ type GatewayApp struct {
 	oauthBusy            bool
 	notice               string
 	noticeErr            bool
+	noticeTab            int
+	proxyErr             string
 
 	// 以下 UI 输入控件状态仅在主线程 view() 内读写。
 	tab               int
@@ -298,35 +313,58 @@ func (a *GatewayApp) writeClipboard(text string) {
 func (a *GatewayApp) copyBaseURL() {
 	u := a.baseURL()
 	a.writeClipboard(u)
-	a.setNotice("已复制接口地址: "+u, false)
+	a.setTabNotice(a.tab, "已复制接口地址: "+u, false)
 }
 
-func (a *GatewayApp) setNotice(msg string, isErr bool) {
+func (a *GatewayApp) setTabNotice(tab int, msg string, isErr bool) {
 	a.mu.Lock()
 	a.notice = msg
 	a.noticeErr = isErr
+	a.noticeTab = tab
 	a.mu.Unlock()
 	if a.win != nil {
 		a.win.Invalidate()
 	}
 }
 
+func (a *GatewayApp) clearNotice() {
+	a.mu.Lock()
+	a.notice = ""
+	a.noticeErr = false
+	a.mu.Unlock()
+}
+
+func (a *GatewayApp) setProxyErr(msg string) {
+	a.mu.Lock()
+	a.proxyErr = msg
+	a.mu.Unlock()
+	if a.win != nil {
+		a.win.Invalidate()
+	}
+}
+
+func (a *GatewayApp) currentProxyErr() string {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.proxyErr
+}
+
 func (a *GatewayApp) startProxy() {
 	if err := a.srv.Start(); err != nil {
-		a.setNotice("启动代理失败: "+err.Error(), true)
+		a.setProxyErr("启动代理失败: " + err.Error())
 		return
 	}
-	a.setNotice("代理已在 "+a.baseURL()+" 持续监听", false)
+	a.setProxyErr("")
 }
 
 func (a *GatewayApp) stopProxy() {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	if err := a.srv.Stop(ctx); err != nil {
-		a.setNotice("停止代理出错: "+err.Error(), true)
+		a.setProxyErr("停止代理出错: " + err.Error())
 		return
 	}
-	a.setNotice("本地代理已停止", false)
+	a.setProxyErr("")
 }
 
 func (a *GatewayApp) toggleProxy() {
@@ -341,7 +379,7 @@ func (a *GatewayApp) toggleProxy() {
 func (a *GatewayApp) applyNetworkConfig() {
 	port, err := strconv.Atoi(strings.TrimSpace(a.portInput))
 	if err != nil || port <= 0 || port > 65535 {
-		a.setNotice("端口必须在 1 到 65535 之间", true)
+		a.setTabNotice(tabOverview, "端口必须在 1 到 65535 之间", true)
 		return
 	}
 	host := strings.TrimSpace(a.hostInput)
@@ -356,7 +394,7 @@ func (a *GatewayApp) applyNetworkConfig() {
 	a.mu.Unlock()
 
 	if err := config.Save(a.configDir, cfg); err != nil {
-		a.setNotice("保存配置失败: "+err.Error(), true)
+		a.setTabNotice(tabOverview, "保存配置失败: "+err.Error(), true)
 		return
 	}
 	a.srv.UpdateConfig(cfg)
@@ -366,9 +404,12 @@ func (a *GatewayApp) applyNetworkConfig() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		_ = a.srv.Stop(cancelCtxWrap(ctx, cancel))
 		a.startProxy()
+		if a.currentProxyErr() == "" {
+			a.setTabNotice(tabOverview, "网络设置已保存并重启代理", false)
+		}
 		return
 	}
-	a.setNotice("网络设置已保存", false)
+	a.setTabNotice(tabOverview, "网络设置已保存", false)
 }
 
 func cancelCtxWrap(ctx context.Context, cancel context.CancelFunc) context.Context {
@@ -384,7 +425,7 @@ func (a *GatewayApp) saveConfigField() {
 	cfg := a.cfg
 	a.mu.RUnlock()
 	if err := config.Save(a.configDir, cfg); err != nil {
-		a.setNotice("保存配置失败: "+err.Error(), true)
+		a.setTabNotice(tabOverview, "保存配置失败: "+err.Error(), true)
 		return
 	}
 	a.srv.UpdateConfig(cfg)
@@ -399,7 +440,7 @@ func (a *GatewayApp) startOAuth() {
 	sess, err := cc.StartOAuth(cc.DefaultWebURL)
 	if err != nil {
 		a.mu.Unlock()
-		a.setNotice("发起 OAuth 登录失败: "+err.Error(), true)
+		a.setTabNotice(tabAccounts, "发起 OAuth 登录失败: "+err.Error(), true)
 		return
 	}
 	a.oauthSess = sess
@@ -407,9 +448,9 @@ func (a *GatewayApp) startOAuth() {
 	a.mu.Unlock()
 
 	if err := mygo.Shell.OpenExternal(sess.AuthURL); err != nil {
-		a.setNotice("打开浏览器失败，请检查默认浏览器设置: "+err.Error(), true)
+		a.setTabNotice(tabAccounts, "打开浏览器失败，请检查默认浏览器设置: "+err.Error(), true)
 	} else {
-		a.setNotice("已打开浏览器登录页，请完成授权...", false)
+		a.setTabNotice(tabAccounts, "已打开浏览器登录页，请完成授权...", false)
 	}
 
 	go func() {
@@ -421,7 +462,7 @@ func (a *GatewayApp) startOAuth() {
 		a.oauthSess = nil
 		a.mu.Unlock()
 		if err != nil {
-			a.setNotice("登录未完成: "+err.Error(), true)
+			a.setTabNotice(tabAccounts, "登录未完成: "+err.Error(), true)
 			return
 		}
 		acc := accounts.Account{
@@ -432,14 +473,14 @@ func (a *GatewayApp) startOAuth() {
 			BoundToken: res.BoundToken,
 		}
 		if err := a.store.Upsert(acc, true); err != nil {
-			a.setNotice("保存登录账号失败: "+err.Error(), true)
+			a.setTabNotice(tabAccounts, "保存登录账号失败: "+err.Error(), true)
 			return
 		}
 		name := acc.UserName
 		if name == "" {
 			name = acc.Email
 		}
-		a.setNotice("已添加并启用账号: "+name, false)
+		a.setTabNotice(tabAccounts, "已添加并启用账号: "+name, false)
 		a.refreshQuotaAsync(acc)
 	}()
 }
@@ -508,31 +549,38 @@ func (a *GatewayApp) view(c *ui.Context) {
 		}
 	}
 
-	ui.Column(c).Fill().Padding(18).Gap(12).Children(func() {
-		a.viewHeader(c, t, stats, activeAcc)
+	ui.Column(c).Fill().Padding(windowEdgePadding, windowEdgePadding-scrollTrackGutter, windowEdgePadding, windowEdgePadding).Gap(12).Children(func() {
+		ui.Column(c).Gap(12).Padding(0, scrollTrackGutter, 0, 0).Children(func() {
+			a.viewHeader(c, t, stats, activeAcc)
+			a.viewProxyStatusBar(c, t, stats, activeAcc, a.currentProxyErr())
 
-		a.mu.RLock()
-		notice, noticeErr := a.notice, a.noticeErr
-		a.mu.RUnlock()
-		if notice != "" {
-			col := t.Accent
-			if noticeErr {
-				col = t.Danger
+			prevTab := a.tab
+			ui.Tabs(c, &a.tab, "概览与设置", "数据统计", "模型配置", "账号与配额", "请求日志")
+			if a.tab != prevTab {
+				a.clearNotice()
 			}
-			ui.Text(c, notice).FontSize(12).TextColor(col)
-		}
+			ui.Divider(c)
 
-		ui.Tabs(c, &a.tab, "概览与设置", "数据统计", "模型配置", "账号与配额", "请求日志")
-		ui.Divider(c)
+			a.mu.RLock()
+			notice, noticeErr, noticeTab := a.notice, a.noticeErr, a.noticeTab
+			a.mu.RUnlock()
+			if notice != "" && noticeTab == a.tab {
+				col := t.Accent
+				if noticeErr {
+					col = t.Danger
+				}
+				ui.Text(c, notice).FontSize(12).TextColor(col)
+			}
+		})
 
 		switch a.tab {
-		case 0:
+		case tabOverview:
 			a.viewOverviewTab(c, t)
-		case 1:
+		case tabStats:
 			a.viewStatsTab(c, t)
-		case 2:
+		case tabModels:
 			a.viewModelsTab(c, t)
-		case 3:
+		case tabAccounts:
 			a.viewAccountsTab(c, t, activeID, accList)
 		default:
 			a.viewLogsTab(c, t, logs)
@@ -540,18 +588,35 @@ func (a *GatewayApp) view(c *ui.Context) {
 	})
 }
 
+func pillBadge(c *ui.Context, text string, col ui.Color) ui.Element {
+	return ui.Badge(c, text).
+		TextColor(col).
+		Padding(2, 8).
+		AlignItems(ui.Center).
+		Justify(ui.Center)
+}
+
 func (a *GatewayApp) viewHeader(c *ui.Context, t *ui.Theme, stats proxy.Stats, active accounts.Account) {
-	ui.Row(c).Gap(12).AlignItems(ui.Center).Children(func() {
-		ui.Column(c).Grow(1).Gap(4).Children(func() {
-			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, "Command Code 本地网关").FontSize(19).Bold()
-				if stats.Running {
-					ui.Badge(c, "运行中 · "+a.baseURL()).TextColor(t.Success)
-				} else {
-					ui.Badge(c, "已停止").TextColor(t.TextMuted)
+	ui.Column(c).Gap(6).Children(func() {
+		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, "Command Code 本地网关").FontSize(19).Bold()
+			ui.Spacer(c)
+			if ui.Button(c, "复制地址").Clicked() {
+				a.copyBaseURL()
+			}
+			if stats.Running {
+				if ui.Button(c, "停止代理").Clicked() {
+					a.stopProxy()
 				}
-			})
-			accText := "未选择账号（请前往账号页登录）"
+			} else {
+				if ui.PrimaryButton(c, "启动代理").Clicked() {
+					a.startProxy()
+				}
+			}
+		})
+
+		ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, "当前账号").FontSize(12).TextColor(t.TextMuted)
 			if active.UserID != "" {
 				label := active.UserName
 				if label == "" {
@@ -560,22 +625,33 @@ func (a *GatewayApp) viewHeader(c *ui.Context, t *ui.Theme, stats proxy.Stats, a
 				if label == "" {
 					label = active.UserID
 				}
-				accText = "当前账号: " + label
+				pillBadge(c, label, t.Accent)
+			} else {
+				pillBadge(c, "未登录 · 请前往账号页", t.Warning)
 			}
-			ui.Text(c, accText).FontSize(12).TextColor(t.TextMuted)
 		})
+	})
+}
 
-		if ui.Button(c, "复制地址").Clicked() {
-			a.copyBaseURL()
-		}
-		if stats.Running {
-			if ui.Button(c, "停止代理").Clicked() {
-				a.stopProxy()
-			}
-		} else {
-			if ui.PrimaryButton(c, "启动代理").Clicked() {
-				a.startProxy()
-			}
+func (a *GatewayApp) viewProxyStatusBar(c *ui.Context, t *ui.Theme, stats proxy.Stats, active accounts.Account, proxyErr string) {
+	errText := strings.TrimSpace(proxyErr)
+	if errText == "" {
+		errText = strings.TrimSpace(stats.LastError)
+	}
+	ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+		switch {
+		case errText != "":
+			pillBadge(c, "监听异常", t.Danger)
+			ui.Text(c, errText).FontSize(12).TextColor(t.Danger)
+		case stats.Running && active.UserID == "":
+			pillBadge(c, "运行中 · 未登录账号", t.Warning)
+			ui.Text(c, a.baseURL()+" · 请前往账号页登录").FontSize(12).TextColor(t.TextMuted)
+		case stats.Running:
+			pillBadge(c, "运行中", t.Success)
+			ui.Text(c, a.baseURL()).FontSize(12).TextColor(t.TextMuted)
+		default:
+			pillBadge(c, "已停止", t.TextMuted)
+			ui.Text(c, "代理未监听").FontSize(12).TextColor(t.TextMuted)
 		}
 	})
 }
@@ -589,7 +665,7 @@ func (a *GatewayApp) viewOverviewTab(c *ui.Context, t *ui.Theme) {
 	}
 
 	ui.Scroll(c.Key("overview-scroll")).Grow(1).Children(func() {
-		ui.Column(c).Gap(10).Padding(0, 4, 6, 0).Children(func() {
+		ui.Column(c).Gap(10).Padding(0, scrollTrackGutter, 6, 0).Children(func() {
 			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 				ui.Text(c, "用量概览").FontSize(13).Bold()
 				ui.Spacer(c)
@@ -685,26 +761,28 @@ func (a *GatewayApp) viewModelsTab(c *ui.Context, t *ui.Theme) {
 	enabledCnt, totalCnt := a.catalog.AllowedCount()
 
 	ui.Column(c).Grow(1).Gap(10).Children(func() {
-		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-			if ui.PrimaryButton(c, "拉取模型列表").Clicked() {
-				a.openModelPicker()
-			}
-			if ui.Button(c, "回退到上次配置").Disabled(!hasPrev).Clicked() {
-				if err := a.catalog.RestorePrevious(); err != nil {
-					a.setNotice("回退失败: "+err.Error(), true)
-				} else {
-					a.setNotice("已恢复为上一次保存的模型配置", false)
+		ui.Column(c).Gap(10).Padding(0, scrollTrackGutter, 0, 0).Children(func() {
+			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+				if ui.PrimaryButton(c, "拉取模型列表").Clicked() {
+					a.openModelPicker()
 				}
-			}
-		})
+				if ui.Button(c, "回退到上次配置").Disabled(!hasPrev).Clicked() {
+					if err := a.catalog.RestorePrevious(); err != nil {
+						a.setTabNotice(tabModels, "回退失败: "+err.Error(), true)
+					} else {
+						a.setTabNotice(tabModels, "已恢复为上一次保存的模型配置", false)
+					}
+				}
+			})
 
-		prevStatus := "暂无备份"
-		if hasPrev {
-			prevStatus = "已备份可回退"
-		}
-		ui.Textf(c, "本次配置: %s · 上次配置: %s (%s) · 已放行 %d / %d 款",
-			models.CurrentFileName, models.PreviousFileName, prevStatus, enabledCnt, totalCnt).
-			FontSize(12).TextColor(t.TextMuted)
+			prevStatus := "暂无备份"
+			if hasPrev {
+				prevStatus = "已备份可回退"
+			}
+			ui.Textf(c, "本次配置: %s · 上次配置: %s (%s) · 已放行 %d / %d 款",
+				models.CurrentFileName, models.PreviousFileName, prevStatus, enabledCnt, totalCnt).
+				FontSize(12).TextColor(t.TextMuted)
+		})
 
 		q := strings.ToLower(strings.TrimSpace(a.modelFilter))
 		filtered := make([]models.ModelEntry, 0, len(cfg.Models))
@@ -744,7 +822,7 @@ func (a *GatewayApp) viewModelsTab(c *ui.Context, t *ui.Theme) {
 			}
 		}
 
-		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+		ui.Row(c).Gap(8).Padding(0, scrollTrackGutter, 0, 0).AlignItems(ui.Center).Children(func() {
 			ui.TextInput(c.Key("model-filter"), &a.modelFilter).Grow(1).Placeholder("按模型名称或 ID 筛选...")
 
 			selToggleLabel := "全选"
@@ -779,13 +857,13 @@ func (a *GatewayApp) viewModelsTab(c *ui.Context, t *ui.Theme) {
 			if accentActionButton(c, t, "model-batch-allow", allowLabel, len(selectedIDs) == 0).Clicked() {
 				updated, err := a.catalog.SetManyEnabled(selectedIDs, nextEnabled)
 				if err != nil {
-					a.setNotice("批量更新放行状态失败: "+err.Error(), true)
+					a.setTabNotice(tabModels, "批量更新放行状态失败: "+err.Error(), true)
 				} else {
 					a.modelSelected = make(map[string]bool)
 					if nextEnabled {
-						a.setNotice(fmt.Sprintf("已批量放行 %d 款模型", updated), false)
+						a.setTabNotice(tabModels, fmt.Sprintf("已批量放行 %d 款模型", updated), false)
 					} else {
-						a.setNotice(fmt.Sprintf("已批量禁用 %d 款模型", updated), false)
+						a.setTabNotice(tabModels, fmt.Sprintf("已批量禁用 %d 款模型", updated), false)
 					}
 				}
 			}
@@ -797,16 +875,16 @@ func (a *GatewayApp) viewModelsTab(c *ui.Context, t *ui.Theme) {
 			if dangerActionButton(c, t, "model-batch-del", batchLabel, len(selectedIDs) == 0).Clicked() {
 				removed, err := a.catalog.RemoveMany(selectedIDs)
 				if err != nil {
-					a.setNotice("批量删除失败: "+err.Error(), true)
+					a.setTabNotice(tabModels, "批量删除失败: "+err.Error(), true)
 				} else {
 					a.modelSelected = make(map[string]bool)
-					a.setNotice(fmt.Sprintf("已批量移除 %d 款模型", removed), false)
+					a.setTabNotice(tabModels, fmt.Sprintf("已批量移除 %d 款模型", removed), false)
 				}
 			}
 		})
 
 		ui.Scroll(c.Key("model-scroll")).Grow(1).Children(func() {
-			ui.Column(c).Gap(6).Children(func() {
+			ui.Column(c).Gap(6).Padding(0, scrollTrackGutter, 6, 0).Children(func() {
 				for _, item := range filtered {
 					item := item
 					borderCol := t.Border
@@ -835,14 +913,14 @@ func (a *GatewayApp) viewModelsTab(c *ui.Context, t *ui.Theme) {
 								ui.Text(c, item.ID).FontSize(11).TextColor(t.TextMuted)
 								if ui.Button(c.Key("mcopy-"+item.ID), "复制 ID").Padding(2, 8).FontSize(11).Clicked() {
 									a.writeClipboard(item.ID)
-									a.setNotice("已复制模型 ID: "+item.ID, false)
+									a.setTabNotice(tabModels, "已复制模型 ID: "+item.ID, false)
 								}
 							})
 						})
 						enabled := item.Enabled
 						if allowSwitchControl(c, t, "msw-"+item.ID, &enabled) {
 							if err := a.catalog.SetEnabled(item.ID, enabled); err != nil {
-								a.setNotice("保存放行状态失败: "+err.Error(), true)
+								a.setTabNotice(tabModels, "保存放行状态失败: "+err.Error(), true)
 							}
 						}
 					})
@@ -940,49 +1018,51 @@ func (a *GatewayApp) viewAccountsTab(c *ui.Context, t *ui.Theme, activeID string
 	a.mu.RUnlock()
 
 	ui.Column(c).Grow(1).Gap(10).Children(func() {
-		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-			if oauthBusy {
-				if ui.Button(c, "取消 OAuth 登录").Clicked() {
-					a.cancelOAuth()
+		ui.Column(c).Gap(10).Padding(0, scrollTrackGutter, 0, 0).Children(func() {
+			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+				if oauthBusy {
+					if ui.Button(c, "取消 OAuth 登录").Clicked() {
+						a.cancelOAuth()
+					}
+				} else {
+					if ui.PrimaryButton(c, "+ 浏览器 OAuth 登录").Clicked() {
+						a.startOAuth()
+					}
 				}
-			} else {
-				if ui.PrimaryButton(c, "+ 浏览器 OAuth 登录").Clicked() {
-					a.startOAuth()
+				if ui.Button(c, "手动导入 API Key").Clicked() {
+					a.showManualAccount = !a.showManualAccount
 				}
-			}
-			if ui.Button(c, "手动导入 API Key").Clicked() {
-				a.showManualAccount = !a.showManualAccount
-			}
-			ui.Spacer(c)
-			if ui.Button(c, "刷新全部配额").Disabled(len(list) == 0).Clicked() {
-				a.refreshAllQuotas()
+				ui.Spacer(c)
+				if ui.Button(c, "刷新全部配额").Disabled(len(list) == 0).Clicked() {
+					a.refreshAllQuotas()
+				}
+			})
+
+			if a.showManualAccount {
+				ui.Row(c).Padding(10).Gap(8).Border(1, t.Border).Radius(8).AlignItems(ui.Center).Children(func() {
+					ui.TextInput(c.Key("mname"), &a.manualName).Width(160).Placeholder("备注名称（可选）")
+					ui.TextInput(c.Key("mkey"), &a.manualAPIKey).Grow(1).Password().Placeholder("粘贴 Command Code API Key")
+					if ui.PrimaryButton(c, "添加").Disabled(strings.TrimSpace(a.manualAPIKey) == "").Clicked() {
+						acc := accounts.Account{
+							UserName: strings.TrimSpace(a.manualName),
+							APIKey:   strings.TrimSpace(a.manualAPIKey),
+						}
+						if err := a.store.Upsert(acc, true); err != nil {
+							a.setTabNotice(tabAccounts, "添加失败: "+err.Error(), true)
+						} else {
+							a.manualName = ""
+							a.manualAPIKey = ""
+							a.showManualAccount = false
+							a.setTabNotice(tabAccounts, "已添加并切换至新账号", false)
+							a.refreshAllQuotas()
+						}
+					}
+				})
 			}
 		})
 
-		if a.showManualAccount {
-			ui.Row(c).Padding(10).Gap(8).Border(1, t.Border).Radius(8).AlignItems(ui.Center).Children(func() {
-				ui.TextInput(c.Key("mname"), &a.manualName).Width(160).Placeholder("备注名称（可选）")
-				ui.TextInput(c.Key("mkey"), &a.manualAPIKey).Grow(1).Password().Placeholder("粘贴 Command Code API Key")
-				if ui.PrimaryButton(c, "添加").Disabled(strings.TrimSpace(a.manualAPIKey) == "").Clicked() {
-					acc := accounts.Account{
-						UserName: strings.TrimSpace(a.manualName),
-						APIKey:   strings.TrimSpace(a.manualAPIKey),
-					}
-					if err := a.store.Upsert(acc, true); err != nil {
-						a.setNotice("添加失败: "+err.Error(), true)
-					} else {
-						a.manualName = ""
-						a.manualAPIKey = ""
-						a.showManualAccount = false
-						a.setNotice("已添加并切换至新账号", false)
-						a.refreshAllQuotas()
-					}
-				}
-			})
-		}
-
 		if len(list) == 0 {
-			ui.Column(c).Grow(1).Center().Gap(8).Children(func() {
+			ui.Column(c).Grow(1).Center().Gap(8).Padding(0, scrollTrackGutter, 0, 0).Children(func() {
 				ui.Text(c, "暂无 Command Code 账号").FontSize(15).Bold()
 				ui.Text(c, "点击上方「浏览器 OAuth 登录」或「手动导入 API Key」即可开始转发").FontSize(12).TextColor(t.TextMuted)
 			})
@@ -990,7 +1070,7 @@ func (a *GatewayApp) viewAccountsTab(c *ui.Context, t *ui.Theme, activeID string
 		}
 
 		ui.Scroll(c.Key("acc-scroll")).Grow(1).Children(func() {
-			ui.Column(c).Gap(8).Children(func() {
+			ui.Column(c).Gap(8).Padding(0, scrollTrackGutter, 6, 0).Children(func() {
 				for _, acc := range list {
 					acc := acc
 					isActive := acc.UserID == activeID
@@ -1006,94 +1086,66 @@ func (a *GatewayApp) viewAccountsTab(c *ui.Context, t *ui.Theme, activeID string
 					if isActive {
 						borderCol = t.Accent
 					}
-					ui.Column(c.Key("acc-"+acc.UserID)).Padding(12).Gap(8).Border(1, borderCol).Radius(8).Children(func() {
+					card := ui.Column(c.Key("acc-"+acc.UserID)).Padding(12, 14).Gap(10).Border(1, borderCol).Radius(8)
+					if isActive {
+						// 当前激活卡片使用淡主色底纹强化视觉区分
+						card.Background(t.Accent.Mix(t.Background, 0.94))
+					}
+					card.Children(func() {
+						// 头部第一行：账号名称与紧凑操作按钮
 						ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-							ui.Text(c, title).FontSize(14).Bold()
-							if acc.Email != "" && acc.Email != title {
-								ui.Text(c, acc.Email).FontSize(12).TextColor(t.TextMuted)
-							}
-							if q, ok := quotas[acc.UserID]; ok && q.Error == "" && q.Plan != "" {
-								ui.Badge(c, q.Plan).TextColor(t.Accent)
-							}
-							if isActive {
-								ui.Badge(c, "当前使用").TextColor(t.Success)
-							}
+							ui.Text(c, title).FontSize(15).Bold()
 							ui.Spacer(c)
 							if !isActive {
-								if ui.PrimaryButton(c.Key("use-"+acc.UserID), "设为当前").Clicked() {
+								if ui.PrimaryButton(c.Key("use-"+acc.UserID), "设为当前").Height(24).Padding(0, 10).FontSize(12).Clicked() {
 									if err := a.store.SetActive(acc.UserID); err != nil {
-										a.setNotice("切换失败: "+err.Error(), true)
+										a.setTabNotice(tabAccounts, "切换失败: "+err.Error(), true)
 									} else {
-										a.setNotice("已切换当前账号为 "+title, false)
+										a.setTabNotice(tabAccounts, "已切换当前账号为 "+title, false)
 										a.syncTrayLabel()
 									}
 								}
 							}
-							if ui.Button(c.Key("q-"+acc.UserID), "刷新配额").Disabled(loading[acc.UserID]).Clicked() {
+							if ui.Button(c.Key("q-"+acc.UserID), "刷新配额").Height(24).Padding(0, 10).FontSize(12).Disabled(loading[acc.UserID]).Clicked() {
 								a.refreshQuotaAsync(acc)
 							}
-							if ui.Button(c.Key("del-"+acc.UserID), "删除").Clicked() {
+							if ui.Button(c.Key("del-"+acc.UserID), "删除").Height(24).Padding(0, 10).FontSize(12).Clicked() {
 								_ = a.store.Remove(acc.UserID)
-								a.setNotice("已移除账号 "+title, false)
+								a.setTabNotice(tabAccounts, "已移除账号 "+title, false)
 								a.syncTrayLabel()
 							}
 						})
 
+						// 头部第二行：统一 12px 量级的邮箱与状态徽章，避免与大标题混排时基线错位
+						q, hasQuota := quotas[acc.UserID]
+						hasEmail := acc.Email != "" && acc.Email != title
+						hasPlan := hasQuota && q.Error == "" && q.Plan != ""
+						if hasEmail || hasPlan || isActive {
+							ui.Row(c).Wrap().GapX(6).GapY(4).AlignItems(ui.Center).Children(func() {
+								if hasEmail {
+									ui.Text(c, acc.Email).FontSize(12).TextColor(t.TextMuted)
+								}
+								if hasEmail && (hasPlan || isActive) {
+									ui.Text(c, "·").FontSize(12).TextColor(t.TextMuted)
+								}
+								if hasPlan {
+									pillBadge(c, q.Plan, t.Accent)
+								}
+								if isActive {
+									pillBadge(c, "当前使用", t.Success)
+								}
+							})
+						}
+
+						ui.Divider(c)
+
 						if loading[acc.UserID] {
 							ui.Text(c, "正在查询配额与订阅信息...").FontSize(12).TextColor(t.TextMuted)
-						} else if q, ok := quotas[acc.UserID]; ok {
+						} else if hasQuota {
 							if q.Error != "" {
 								ui.Text(c, q.Error).FontSize(12).TextColor(t.Danger)
 							} else if q.HasMonthly || q.HasFiveHour || q.HasWeekly {
-								ui.Column(c).Gap(6).Children(func() {
-									if q.HasMonthly {
-										monthlyCap := q.MonthlyCap
-										if monthlyCap <= 0 {
-											monthlyCap = 10
-										}
-										pct := int(q.MonthlyRatio*100 + 0.5)
-										line := fmt.Sprintf("月度额度：剩余 $%.2f / $%.2f (%d%%)", q.MonthlyCredits, monthlyCap, pct)
-										col := t.TextMuted
-										if q.MonthlyCredits <= 0.15 {
-											line += " · 已耗尽"
-											col = t.Danger
-										}
-										ui.Text(c, line).FontSize(12).TextColor(col)
-										ui.Progress(c.Key("mbar-"+acc.UserID), q.MonthlyRatio).Height(6)
-									}
-									if q.HasFiveHour {
-										rem := q.FiveHourCap - q.FiveHourUsed
-										if rem < 0 {
-											rem = 0
-										}
-										pct := int(q.FiveHourRatio*100 + 0.5)
-										line := fmt.Sprintf("5 小时配额：剩余 %.1f / 上限 %.1f (已用 %.1f · %d%%)", rem, q.FiveHourCap, q.FiveHourUsed, pct)
-										col := t.TextMuted
-										if q.FiveHourExceeded {
-											line += " · 已超限"
-											col = t.Danger
-										}
-										ui.Text(c, line).FontSize(12).TextColor(col)
-										ui.Progress(c.Key("hbar-"+acc.UserID), q.FiveHourRatio).Height(6)
-									}
-									if q.HasWeekly {
-										rem := q.WeeklyCap - q.WeeklyUsed
-										if rem < 0 {
-											rem = 0
-										}
-										pct := int(q.WeeklyRatio*100 + 0.5)
-										line := fmt.Sprintf("周配额：剩余 %.1f / 上限 %.1f (已用 %.1f · %d%%)", rem, q.WeeklyCap, q.WeeklyUsed, pct)
-										if q.WeeklyResetAt > 0 {
-											line += " · " + formatResetCountdown(q.WeeklyResetAt)
-										}
-										col := t.TextMuted
-										if q.WeeklyExceeded {
-											col = t.Danger
-										}
-										ui.Text(c, line).FontSize(12).TextColor(col)
-										ui.Progress(c.Key("wbar-"+acc.UserID), q.WeeklyRatio).Height(6)
-									}
-								})
+								viewAccountQuotaColumns(c, t, acc.UserID, q)
 							} else {
 								summary := q.LimitSummary
 								if q.Plan != "" && !strings.Contains(summary, q.Plan) {
@@ -1114,9 +1166,94 @@ func (a *GatewayApp) viewAccountsTab(c *ui.Context, t *ui.Theme, activeID string
 	})
 }
 
+func viewAccountQuotaColumns(c *ui.Context, t *ui.Theme, userID string, q cc.QuotaInfo) {
+	ui.Row(c).Gap(12).AlignItems(ui.Stretch).Children(func() {
+		if q.HasMonthly {
+			monthlyCap := q.MonthlyCap
+			if monthlyCap <= 0 {
+				monthlyCap = 10
+			}
+			pct := int(q.MonthlyRatio*100 + 0.5)
+			sub := fmt.Sprintf("剩余 %d%%", pct)
+			danger := q.MonthlyCredits <= 0.15
+			if danger {
+				sub += " · 已耗尽"
+			}
+			quotaMiniColumn(
+				c, t,
+				"月度额度",
+				fmt.Sprintf("$%.2f / $%.2f", q.MonthlyCredits, monthlyCap),
+				"mbar-"+userID,
+				q.MonthlyRatio,
+				sub,
+				danger,
+			)
+		}
+		if q.HasFiveHour {
+			rem := q.FiveHourCap - q.FiveHourUsed
+			if rem < 0 {
+				rem = 0
+			}
+			pct := int(q.FiveHourRatio*100 + 0.5)
+			sub := fmt.Sprintf("剩余 %.1f / %.1f", rem, q.FiveHourCap)
+			if q.FiveHourExceeded {
+				sub += " · 已超限"
+			}
+			quotaMiniColumn(
+				c, t,
+				"5 小时配额",
+				fmt.Sprintf("%d%%", pct),
+				"hbar-"+userID,
+				q.FiveHourRatio,
+				sub,
+				q.FiveHourExceeded,
+			)
+		}
+		if q.HasWeekly {
+			rem := q.WeeklyCap - q.WeeklyUsed
+			if rem < 0 {
+				rem = 0
+			}
+			pct := int(q.WeeklyRatio*100 + 0.5)
+			sub := fmt.Sprintf("剩余 %.1f / %.1f", rem, q.WeeklyCap)
+			if q.WeeklyResetAt > 0 {
+				sub = formatResetCountdown(q.WeeklyResetAt)
+			}
+			if q.WeeklyExceeded {
+				sub += " · 已超限"
+			}
+			quotaMiniColumn(
+				c, t,
+				"周配额",
+				fmt.Sprintf("%d%%", pct),
+				"wbar-"+userID,
+				q.WeeklyRatio,
+				sub,
+				q.WeeklyExceeded,
+			)
+		}
+	})
+}
+
+func quotaMiniColumn(c *ui.Context, t *ui.Theme, label, metric, barKey string, ratio float64, subText string, danger bool) {
+	subCol := t.TextMuted
+	if danger {
+		subCol = t.Danger
+	}
+	ui.Column(c).Grow(1).Basis(0).Gap(5).Children(func() {
+		ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, label).FontSize(12).TextColor(t.TextMuted)
+			ui.Spacer(c)
+			ui.Text(c, metric).FontSize(12).Bold()
+		})
+		ui.Progress(c.Key(barKey), ratio).Height(6)
+		ui.Text(c, subText).FontSize(11).TextColor(subCol)
+	})
+}
+
 func (a *GatewayApp) viewLogsTab(c *ui.Context, t *ui.Theme, logs []proxy.LogEntry) {
 	ui.Column(c).Grow(1).Gap(10).Children(func() {
-		ui.Row(c).AlignItems(ui.Center).Children(func() {
+		ui.Row(c).Padding(0, scrollTrackGutter, 0, 0).AlignItems(ui.Center).Children(func() {
 			ui.Textf(c, "最近 %d 条记录", len(logs)).FontSize(13).TextColor(t.TextMuted)
 			ui.Spacer(c)
 			if ui.Button(c, "清空日志").Disabled(len(logs) == 0).Clicked() {
@@ -1125,14 +1262,14 @@ func (a *GatewayApp) viewLogsTab(c *ui.Context, t *ui.Theme, logs []proxy.LogEnt
 		})
 
 		if len(logs) == 0 {
-			ui.Column(c).Grow(1).Center().Children(func() {
+			ui.Column(c).Grow(1).Center().Padding(0, scrollTrackGutter, 0, 0).Children(func() {
 				ui.Text(c, "暂无请求日志").FontSize(14).TextColor(t.TextMuted)
 			})
 			return
 		}
 
 		ui.Scroll(c.Key("log-scroll")).Grow(1).Children(func() {
-			ui.Column(c).Gap(6).Children(func() {
+			ui.Column(c).Gap(6).Padding(0, scrollTrackGutter, 6, 0).Children(func() {
 				for idx, entry := range logs {
 					col := t.Text
 					if entry.Error != "" || entry.Status >= 400 {

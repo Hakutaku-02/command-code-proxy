@@ -178,7 +178,7 @@ func (a *GatewayApp) viewModelPickerList(c *ui.Context, t *ui.Theme, cached []mo
 	}
 
 	ui.Scroll(c.Key("picker-scroll")).Grow(1).Children(func() {
-		ui.Column(c).Gap(6).Children(func() {
+		ui.Column(c).Gap(6).Padding(0, scrollTrackGutter, 6, 0).Children(func() {
 			for _, item := range filtered {
 				item := item
 				added := existingSet[strings.ToLower(item.ID)]
@@ -209,7 +209,7 @@ func (a *GatewayApp) viewModelPickerList(c *ui.Context, t *ui.Theme, cached []mo
 						ui.Text(c, item.ID).FontSize(11).TextColor(t.TextMuted)
 					})
 					if added {
-						ui.Badge(c, "已添加").TextColor(t.Success)
+						pillBadge(c, "已添加", t.Success)
 					}
 				})
 			}
@@ -236,12 +236,12 @@ func (a *GatewayApp) viewModelPickerFooter(c *ui.Context, t *ui.Theme, cached []
 		if ui.PrimaryButton(c.Key("picker-confirm"), confirmLabel).Disabled(len(selectedList) == 0).Clicked() {
 			added, err := a.catalog.AddModelsFromCache(selectedList)
 			if err != nil {
-				a.setNotice("添加模型失败: "+err.Error(), true)
+				a.setTabNotice(tabModels, "添加模型失败: "+err.Error(), true)
 				return
 			}
 			a.showModelPicker = false
 			a.pickerSelected = nil
-			a.setNotice(fmt.Sprintf("已添加 %d 款模型（默认不放行）", added), false)
+			a.setTabNotice(tabModels, fmt.Sprintf("已添加 %d 款模型（默认不放行）", added), false)
 		}
 	})
 }
