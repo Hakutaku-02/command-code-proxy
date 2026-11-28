@@ -7,10 +7,12 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"cmdc-proxy/internal/accounts"
 	"cmdc-proxy/internal/cc"
 	"cmdc-proxy/internal/config"
+	"cmdc-proxy/internal/logging"
 	"cmdc-proxy/internal/models"
 	"cmdc-proxy/internal/stats"
 )
@@ -67,6 +69,12 @@ func TestChatCompletionsAllowedAndModelMapping(t *testing.T) {
 				"{\"type\":\"finish\",\"finishReason\":\"stop\",\"totalUsage\":{\"inputTokens\":12,\"outputTokens\":5,\"inputTokenDetails\":{\"cacheReadTokens\":3}}}\n")
 	})
 	defer cleanup()
+
+	ls, err := logging.NewStore("")
+	if err != nil {
+		t.Fatalf("logging.NewStore: %v", err)
+	}
+	srv.SetLogStore(ls)
 
 	// 1. 严格匹配三款内置核心模型官方全名并放行，且校验发往上游的封包 Schema
 	for _, tc := range []struct {
@@ -154,9 +162,9 @@ func TestChatCompletionsAllowedAndModelMapping(t *testing.T) {
 	if !strings.Contains(string(rawSSE), `"prompt_tokens_details":{"cached_tokens":3}`) {
 		t.Fatalf("expected prompt_tokens_details.cached_tokens in SSE usage, got:\n%s", rawSSE)
 	}
-	_, snapLogs := srv.Snapshot()
-	if len(snapLogs) == 0 || snapLogs[0].CacheReadTokens != 3 {
-		t.Fatalf("expected CacheReadTokens=3 in logged entry, got %+v", snapLogs)
+	snapLogs, _ := ls.Snapshot()
+	if len(snapLogs) == 0 || snapLogs[0].Request == nil || snapLogs[0].Request.CacheReadTokens != 3 || !snapLogs[0].Request.Stream {
+		t.Fatalf("expected CacheReadTokens=3 and Stream=true in logged entry, got %+v", snapLogs)
 	}
 
 	// 3. 未知模型、短名（无别名回退）与禁用模型直接拒绝
@@ -180,6 +188,10 @@ func TestChatCompletionsAllowedAndModelMapping(t *testing.T) {
 	disResp.Body.Close()
 	if disResp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("disabled model expected 400, got %d", disResp.StatusCode)
+	}
+	snapLogsAfterBad, _ := ls.Snapshot()
+	if len(snapLogsAfterBad) == 0 || snapLogsAfterBad[0].Level != logging.LevelError || snapLogsAfterBad[0].Request == nil || snapLogsAfterBad[0].Request.Stage != "validate" {
+		t.Fatalf("expected validate stage on rejected model log, got %+v", snapLogsAfterBad)
 	}
 
 	// 4. 只保留 /v1/chat/completions 与 /v1/models，其余端点返回 404
@@ -206,7 +218,7 @@ func TestChatCompletionsAllowedAndModelMapping(t *testing.T) {
 		}
 	}
 
-	stats, _ := srv.Snapshot()
+	stats := srv.Snapshot()
 	if stats.TotalRequests < 4 || stats.InputTokens != 48 {
 		t.Fatalf("unexpected stats: %+v", stats)
 	}
@@ -418,10 +430,12 @@ func TestLargeRequestOver16MiBAndMaxBytesRejection(t *testing.T) {
 	defer cleanup()
 
 	logDir := t.TempDir()
-	if err := srv.EnableFileLogging(logDir); err != nil {
-		t.Fatalf("EnableFileLogging: %v", err)
+	ls, err := logging.NewStore(logDir)
+	if err != nil {
+		t.Fatalf("logging.NewStore: %v", err)
 	}
-	defer srv.CloseLogger()
+	defer ls.Close()
+	srv.SetLogStore(ls)
 
 	// 1. 超过旧 16 MiB 上限的 20 MiB 请求应完整通过，不再被静默截断。
 	bigContent := strings.Repeat("a", 20*1024*1024)
@@ -452,65 +466,141 @@ func TestLargeRequestOver16MiBAndMaxBytesRejection(t *testing.T) {
 		t.Fatalf("expected 413 on oversized request, got %d (%+v)", overResp.StatusCode, errOut)
 	}
 
-	_, logs := srv.Snapshot()
-	if len(logs) < 2 || logs[0].Status != http.StatusRequestEntityTooLarge {
-		t.Fatalf("expected logged 413 entry, got %+v", logs)
+	logs, _ := ls.Snapshot()
+	if len(logs) < 2 || logs[0].Kind != logging.KindRequest || logs[0].Level != logging.LevelError || logs[0].Request == nil || logs[0].Request.Status != http.StatusRequestEntityTooLarge || logs[0].Request.Stage != "read_body" {
+		t.Fatalf("expected logged 413 entry at read_body stage, got %+v", logs)
 	}
-	if logs[1].RequestBytes <= 20*1024*1024 {
-		t.Fatalf("expected 20MiB request_bytes recorded, got %d", logs[1].RequestBytes)
+	if logs[1].Request == nil || logs[1].Request.RequestBytes <= 20*1024*1024 {
+		t.Fatalf("expected 20MiB request_bytes recorded, got %+v", logs[1])
 	}
 }
 
-func TestServerReloadsLatest100LogsOnRestart(t *testing.T) {
+func TestServerReloadsLatestLogsOnRestartAndSystemLogDoesNotCountRequests(t *testing.T) {
 	logDir := t.TempDir()
-	fl, err := NewFileLogger(logDir)
+	seedStore, err := logging.NewStore(logDir)
 	if err != nil {
-		t.Fatalf("NewFileLogger: %v", err)
+		t.Fatalf("logging.NewStore: %v", err)
 	}
-	for i := 1; i <= 125; i++ {
-		if err := fl.Append(LogEntry{
-			Method: "POST",
-			Path:   "/v1/chat/completions",
-			Model:  strings.Repeat("m", 1) + string(rune('a'+(i%26))),
-			Status: 200,
+	baseTime := time.Now().Add(-time.Hour)
+	for i := 1; i <= 225; i++ {
+		if err := seedStore.RecordRequest(baseTime.Add(time.Duration(i)*time.Second), logging.RequestInfo{
+			Method:      "POST",
+			Path:        "/v1/chat/completions",
+			Model:       "m" + string(rune('a'+(i%26))),
+			Status:      200,
 			InputTokens: int64(i),
-		}); err != nil {
+		}, ""); err != nil {
 			t.Fatalf("seed log %d: %v", i, err)
 		}
 	}
-	_ = fl.Close()
+	_ = seedStore.Close()
 
 	srv, _, _, cleanup := setupTestServer(t, func(w http.ResponseWriter, r *http.Request) {})
 	defer cleanup()
-	if err := srv.EnableFileLogging(logDir); err != nil {
-		t.Fatalf("EnableFileLogging: %v", err)
-	}
-	defer srv.CloseLogger()
 
-	stats, logs := srv.Snapshot()
-	if len(logs) != 100 {
-		t.Fatalf("expected 100 reloaded logs, got %d", len(logs))
+	ls, err := logging.NewStore(logDir)
+	if err != nil {
+		t.Fatalf("reopen logging.NewStore: %v", err)
 	}
-	if logs[0].InputTokens != 125 || logs[99].InputTokens != 26 {
-		t.Fatalf("unexpected log window: first=%d last=%d", logs[0].InputTokens, logs[99].InputTokens)
+	defer ls.Close()
+	srv.SetLogStore(ls)
+
+	logs, _ := ls.Snapshot()
+	if len(logs) != logging.DefaultMaxMemoryEntries {
+		t.Fatalf("expected %d reloaded logs, got %d", logging.DefaultMaxMemoryEntries, len(logs))
 	}
+	if logs[0].Request == nil || logs[0].Request.InputTokens != 225 || logs[199].Request == nil || logs[199].Request.InputTokens != 26 {
+		t.Fatalf("unexpected log window: first=%+v last=%+v", logs[0], logs[199])
+	}
+
+	// 写入系统日志不应污染代理请求统计。
+	if err := ls.RecordSystem(logging.LevelError, "proxy.serve", "监听异常", "127.0.0.1:11459", "port busy"); err != nil {
+		t.Fatalf("RecordSystem: %v", err)
+	}
+	stats := srv.Snapshot()
 	if stats.TotalRequests != 0 {
-		t.Fatalf("reloading history must not inflate current session stats, got %+v", stats)
+		t.Fatalf("reloading history and system logs must not inflate current session stats, got %+v", stats)
 	}
 
 	// 清空界面内存日志不应删除磁盘文件。
-	srv.ClearLogs()
-	_, afterClear := srv.Snapshot()
+	ls.ClearMemory()
+	afterClear, _ := ls.Snapshot()
 	if len(afterClear) != 0 {
-		t.Fatalf("expected 0 in-memory logs after ClearLogs, got %d", len(afterClear))
+		t.Fatalf("expected 0 in-memory logs after ClearMemory, got %d", len(afterClear))
 	}
-	fl2, err := NewFileLogger(logDir)
+	reopened, err := logging.NewStore(logDir)
 	if err != nil {
 		t.Fatalf("reopen logger: %v", err)
 	}
-	defer fl2.Close()
-	persisted, _ := fl2.LoadRecent(100)
-	if len(persisted) != 100 {
-		t.Fatalf("expected disk logs preserved after ClearLogs, got %d", len(persisted))
+	defer reopened.Close()
+	persisted, _ := reopened.LoadRecent(200)
+	if len(persisted) != 200 {
+		t.Fatalf("expected disk logs preserved after ClearMemory, got %d", len(persisted))
+	}
+}
+
+func TestRequestFailureStagesRecordedInLogStore(t *testing.T) {
+	mode := "ok"
+	srv, _, gw, cleanup := setupTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		switch mode {
+		case "upstream_502":
+			http.Error(w, "upstream overloaded", http.StatusBadGateway)
+		case "stream_err":
+			_, _ = io.WriteString(w, "{\"type\":\"text-delta\",\"text\":\"partial\"}\n{\"type\":\"error\",\"error\":\"stream interrupted\"}\n")
+		default:
+			_, _ = io.WriteString(w, "{\"type\":\"text-delta\",\"text\":\"ok\"}\n{\"type\":\"finish\",\"finishReason\":\"stop\"}\n")
+		}
+	})
+	defer cleanup()
+
+	ls, err := logging.NewStore("")
+	if err != nil {
+		t.Fatalf("logging.NewStore: %v", err)
+	}
+	srv.SetLogStore(ls)
+
+	// 1. upstream 阶段失败（上游 HTTP 502）
+	mode = "upstream_502"
+	r1, err := http.Post(gw.URL+"/v1/chat/completions", "application/json",
+		strings.NewReader(`{"model":"deepseek/deepseek-v4.1-flash","stream":false,"messages":[{"role":"user","content":"hi"}]}`))
+	if err != nil {
+		t.Fatalf("POST upstream_502: %v", err)
+	}
+	r1.Body.Close()
+
+	// 2. stream 阶段失败（SSE 流内错误事件）
+	mode = "stream_err"
+	r2, err := http.Post(gw.URL+"/v1/chat/completions", "application/json",
+		strings.NewReader(`{"model":"deepseek/deepseek-v4.1-flash","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+	if err != nil {
+		t.Fatalf("POST stream_err: %v", err)
+	}
+	_, _ = io.ReadAll(r2.Body)
+	r2.Body.Close()
+
+	// 3. auth 阶段失败（无可用账号）
+	if err := srv.store.Remove("u1"); err != nil {
+		t.Fatalf("remove account u1: %v", err)
+	}
+	r3, err := http.Post(gw.URL+"/v1/chat/completions", "application/json",
+		strings.NewReader(`{"model":"deepseek/deepseek-v4.1-flash","stream":false,"messages":[{"role":"user","content":"hi"}]}`))
+	if err != nil {
+		t.Fatalf("POST auth_err: %v", err)
+	}
+	r3.Body.Close()
+
+	logs, _ := ls.Snapshot()
+	if len(logs) != 3 {
+		t.Fatalf("expected 3 logged failures, got %d", len(logs))
+	}
+	// 索引 0 为最新：auth -> stream -> upstream
+	if logs[0].Request == nil || logs[0].Request.Stage != "auth" || logs[0].Request.Status != http.StatusUnauthorized {
+		t.Fatalf("expected auth stage 401, got %+v", logs[0])
+	}
+	if logs[1].Request == nil || logs[1].Request.Stage != "stream" || !logs[1].Request.Stream || logs[1].Level != logging.LevelError {
+		t.Fatalf("expected stream stage error, got %+v", logs[1])
+	}
+	if logs[2].Request == nil || logs[2].Request.Stage != "upstream" || logs[2].Request.Status != http.StatusBadGateway {
+		t.Fatalf("expected upstream stage 502, got %+v", logs[2])
 	}
 }

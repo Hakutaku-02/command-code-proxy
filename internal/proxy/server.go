@@ -15,31 +15,14 @@ import (
 	"cmdc-proxy/internal/accounts"
 	"cmdc-proxy/internal/cc"
 	"cmdc-proxy/internal/config"
+	"cmdc-proxy/internal/logging"
 	"cmdc-proxy/internal/models"
 	"cmdc-proxy/internal/stats"
 )
 
 const (
-	maxLogEntries       = 100
 	maxRequestBodyBytes = 128 * 1024 * 1024 // 允许单次长任务请求体最大 128 MiB
 )
-
-// LogEntry 记录单次本地代理请求的摘要信息。
-type LogEntry struct {
-	Timestamp        time.Time `json:"timestamp"`
-	Method           string    `json:"method"`
-	Path             string    `json:"path"`
-	Model            string    `json:"model"`
-	Account          string    `json:"account"`
-	Status           int       `json:"status"`
-	DurationMs       int64     `json:"duration_ms"`
-	RequestBytes    int64     `json:"request_bytes,omitempty"`
-	InputTokens     int64     `json:"input_tokens"`
-	OutputTokens    int64     `json:"output_tokens"`
-	CacheReadTokens int64     `json:"cache_read_tokens,omitempty"`
-	ReasoningTokens int64     `json:"reasoning_tokens,omitempty"`
-	Error           string    `json:"error,omitempty"`
-}
 
 // Stats 汇总代理运行期间的全局累计指标。
 type Stats struct {
@@ -61,13 +44,12 @@ type Server struct {
 	client       *cc.Client
 	catalog      *models.Manager
 	statsStore   *stats.Store
+	logStore     *logging.Store
 	cfg          config.Config
 	srv          *http.Server
 	ln           net.Listener
 	running      bool
 	stats        Stats
-	logs         []LogEntry
-	logger       *FileLogger
 	maxBodyBytes int64
 	onUpdate     func()
 }
@@ -79,7 +61,14 @@ func (s *Server) SetStatsStore(st *stats.Store) {
 	s.mu.Unlock()
 }
 
-// NewServer 创建网关服务实例；onUpdate 在状态、统计或日志变化时触发（供 GUI 刷新）。
+// SetLogStore 绑定统一日志存储，用于记录请求明细与代理监听异常。
+func (s *Server) SetLogStore(ls *logging.Store) {
+	s.mu.Lock()
+	s.logStore = ls
+	s.mu.Unlock()
+}
+
+// NewServer 创建网关服务实例；onUpdate 在状态或统计变化时触发（供 GUI 刷新）。
 func NewServer(store *accounts.Store, client *cc.Client, catalog *models.Manager, cfg config.Config, onUpdate func()) *Server {
 	cfg.Normalize()
 	return &Server{
@@ -90,58 +79,6 @@ func NewServer(store *accounts.Store, client *cc.Client, catalog *models.Manager
 		maxBodyBytes: maxRequestBodyBytes,
 		onUpdate:     onUpdate,
 	}
-}
-
-// EnableFileLogging 启用磁盘 JSONL 持久化，并回读最近 100 条历史日志到界面展示。
-func (s *Server) EnableFileLogging(logDir string) error {
-	fl, err := NewFileLogger(logDir)
-	if err != nil {
-		return err
-	}
-	recent, _ := fl.LoadRecent(maxLogEntries)
-
-	s.mu.Lock()
-	old := s.logger
-	s.logger = fl
-	if len(recent) > 0 {
-		combined := make([]LogEntry, 0, len(s.logs)+len(recent))
-		combined = append(combined, s.logs...)
-		combined = append(combined, recent...)
-		if len(combined) > maxLogEntries {
-			combined = combined[:maxLogEntries]
-		}
-		s.logs = combined
-	}
-	s.mu.Unlock()
-
-	if old != nil && old != fl {
-		_ = old.Close()
-	}
-	s.notify()
-	return nil
-}
-
-// CloseLogger 关闭持久化日志文件句柄，供程序退出时调用。
-func (s *Server) CloseLogger() error {
-	s.mu.Lock()
-	fl := s.logger
-	s.logger = nil
-	s.mu.Unlock()
-	if fl != nil {
-		return fl.Close()
-	}
-	return nil
-}
-
-// RecordSystemLog 记录系统或生命周期事件到内存列表与磁盘日志，不影响请求成败统计。
-func (s *Server) RecordSystemLog(path string, status int, msg string) {
-	s.appendLog(LogEntry{
-		Timestamp: time.Now(),
-		Method:    "SYS",
-		Path:      path,
-		Status:    status,
-		Error:     msg,
-	})
 }
 
 // Handler 返回完整的 HTTP 路由处理器（仅保留 /v1/models 与 /v1/chat/completions）。
@@ -169,11 +106,12 @@ func (s *Server) Start() error {
 		Handler:           s.Handler(),
 		ReadHeaderTimeout: 15 * time.Second,
 	}
+	listenAddr := ln.Addr().String()
 	s.ln = ln
 	s.srv = srv
 	s.running = true
 	s.stats.Running = true
-	s.stats.ListenAddr = ln.Addr().String()
+	s.stats.ListenAddr = listenAddr
 	s.stats.LastError = ""
 	s.mu.Unlock()
 
@@ -184,14 +122,11 @@ func (s *Server) Start() error {
 			if s.srv == srv {
 				s.stats.LastError = err.Error()
 			}
+			ls := s.logStore
 			s.mu.Unlock()
-			s.appendLog(LogEntry{
-				Timestamp: time.Now(),
-				Method:    "SYS",
-				Path:      "serve",
-				Status:    500,
-				Error:     err.Error(),
-			})
+			if ls != nil {
+				_ = ls.RecordSystem(logging.LevelError, "proxy.serve", "本地代理监听异常退出", listenAddr, err.Error())
+			}
 		}
 		s.mu.Lock()
 		if s.srv == srv {
@@ -240,58 +175,17 @@ func (s *Server) UpdateConfig(cfg config.Config) {
 	s.notify()
 }
 
-// Snapshot 返回当前统计信息与最近请求日志的只读副本。
-func (s *Server) Snapshot() (Stats, []LogEntry) {
+// Snapshot 返回当前运行状态与会话累计统计的只读副本。
+func (s *Server) Snapshot() Stats {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	logs := make([]LogEntry, len(s.logs))
-	copy(logs, s.logs)
-	return s.stats, logs
-}
-
-// ClearLogs 清空内存中的请求日志。
-func (s *Server) ClearLogs() {
-	s.mu.Lock()
-	s.logs = nil
-	s.mu.Unlock()
-	s.notify()
+	return s.stats
 }
 
 func (s *Server) notify() {
 	if s.onUpdate != nil {
 		s.onUpdate()
 	}
-}
-
-func (s *Server) appendLog(entry LogEntry) {
-	if entry.Timestamp.IsZero() {
-		entry.Timestamp = time.Now()
-	}
-	entry.Error = truncateUTF8(entry.Error, maxStoredErrorBytes)
-
-	s.mu.Lock()
-	if entry.Method != "SYS" {
-		s.stats.TotalRequests++
-		if entry.Status >= 200 && entry.Status < 400 && entry.Error == "" {
-			s.stats.SuccessRequests++
-		} else {
-			s.stats.FailedRequests++
-		}
-	}
-	s.stats.InputTokens += entry.InputTokens
-	s.stats.OutputTokens += entry.OutputTokens
-
-	s.logs = append([]LogEntry{entry}, s.logs...)
-	if len(s.logs) > maxLogEntries {
-		s.logs = s.logs[:maxLogEntries]
-	}
-	logger := s.logger
-	s.mu.Unlock()
-
-	if logger != nil {
-		_ = logger.Append(entry)
-	}
-	s.notify()
 }
 
 func (s *Server) addCacheTokens(n int64) {
@@ -303,29 +197,44 @@ func (s *Server) addCacheTokens(n int64) {
 	s.mu.Unlock()
 }
 
-func (s *Server) recordChatResult(entry LogEntry, workingDir string, stream bool, toolCalls int) {
-	s.appendLog(entry)
-	s.mu.RLock()
-	st := s.statsStore
-	s.mu.RUnlock()
-	if st == nil {
-		return
+func (s *Server) recordChatResult(ts time.Time, req logging.RequestInfo, errMsg string, workingDir string, stream bool, toolCalls int) {
+	if ts.IsZero() {
+		ts = time.Now()
 	}
-	_ = st.Record(stats.Event{
-		Timestamp:        entry.Timestamp,
-		Model:            entry.Model,
-		WorkingDir:       workingDir,
-		Stream:           stream,
-		Status:           entry.Status,
-		Success:          entry.Status >= 200 && entry.Status < 400 && entry.Error == "",
-		DurationMs:       entry.DurationMs,
-		InputTokens:     entry.InputTokens,
-		OutputTokens:    entry.OutputTokens,
-		CacheReadTokens: entry.CacheReadTokens,
-		ReasoningTokens: entry.ReasoningTokens,
-		ToolCalls:       toolCalls,
-		Error:            entry.Error,
-	})
+	s.mu.Lock()
+	s.stats.TotalRequests++
+	if req.Status >= 200 && req.Status < 400 && errMsg == "" {
+		s.stats.SuccessRequests++
+	} else {
+		s.stats.FailedRequests++
+	}
+	s.stats.InputTokens += req.InputTokens
+	s.stats.OutputTokens += req.OutputTokens
+	ls := s.logStore
+	st := s.statsStore
+	s.mu.Unlock()
+
+	if ls != nil {
+		_ = ls.RecordRequest(ts, req, errMsg)
+	}
+	if st != nil {
+		_ = st.Record(stats.Event{
+			Timestamp:       ts,
+			Model:           req.Model,
+			WorkingDir:      workingDir,
+			Stream:          stream,
+			Status:          req.Status,
+			Success:         req.Status >= 200 && req.Status < 400 && errMsg == "",
+			DurationMs:      req.DurationMs,
+			InputTokens:     req.InputTokens,
+			OutputTokens:    req.OutputTokens,
+			CacheReadTokens: req.CacheReadTokens,
+			ReasoningTokens: req.ReasoningTokens,
+			ToolCalls:       toolCalls,
+			Error:           errMsg,
+		})
+	}
+	s.notify()
 }
 
 func peekRequestModelAndStream(body []byte) (model string, stream bool) {
@@ -415,16 +324,16 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			msg = fmt.Sprintf("请求体超过 %d 字节上限", limit)
 		}
 		reqModel, reqStream := peekRequestModelAndStream(body)
-		s.recordChatResult(LogEntry{
-			Timestamp:    start,
+		s.recordChatResult(start, logging.RequestInfo{
 			Method:       r.Method,
 			Path:         r.URL.Path,
 			Model:        reqModel,
+			Stream:       reqStream,
 			Status:       status,
 			DurationMs:   time.Since(start).Milliseconds(),
+			Stage:        "read_body",
 			RequestBytes: int64(len(body)),
-			Error:        msg,
-		}, cwd, reqStream, 0)
+		}, msg, cwd, reqStream, 0)
 		writeErrorJSON(w, status, errType, msg)
 		return
 	}
@@ -441,32 +350,32 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			errType = "model_not_allowed"
 		}
 		reqModel, reqStream := peekRequestModelAndStream(body)
-		s.recordChatResult(LogEntry{
-			Timestamp:    start,
+		s.recordChatResult(start, logging.RequestInfo{
 			Method:       r.Method,
 			Path:         r.URL.Path,
 			Model:        reqModel,
+			Stream:       reqStream,
 			Status:       http.StatusBadRequest,
 			DurationMs:   time.Since(start).Milliseconds(),
+			Stage:        "validate",
 			RequestBytes: reqBytes,
-			Error:        err.Error(),
-		}, cwd, reqStream, 0)
+		}, err.Error(), cwd, reqStream, 0)
 		writeErrorJSON(w, http.StatusBadRequest, errType, err.Error())
 		return
 	}
 
 	acc, err := s.store.Active()
 	if err != nil {
-		s.recordChatResult(LogEntry{
-			Timestamp:    start,
+		s.recordChatResult(start, logging.RequestInfo{
 			Method:       r.Method,
 			Path:         r.URL.Path,
 			Model:        nreq.Model,
+			Stream:       nreq.Stream,
 			Status:       http.StatusUnauthorized,
 			DurationMs:   time.Since(start).Milliseconds(),
+			Stage:        "auth",
 			RequestBytes: reqBytes,
-			Error:        err.Error(),
-		}, nreq.WorkingDir, nreq.Stream, 0)
+		}, err.Error(), nreq.WorkingDir, nreq.Stream, 0)
 		writeErrorJSON(w, http.StatusUnauthorized, "authentication_error", err.Error())
 		return
 	}
@@ -486,17 +395,17 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 	resp, err := s.client.Generate(r.Context(), acc.APIKey, nreq.Payload, meta)
 	if err != nil {
-		s.recordChatResult(LogEntry{
-			Timestamp:    start,
+		s.recordChatResult(start, logging.RequestInfo{
 			Method:       r.Method,
 			Path:         r.URL.Path,
 			Model:        nreq.Model,
 			Account:      accLabel,
+			Stream:       nreq.Stream,
 			Status:       http.StatusBadGateway,
 			DurationMs:   time.Since(start).Milliseconds(),
+			Stage:        "upstream",
 			RequestBytes: reqBytes,
-			Error:        err.Error(),
-		}, nreq.WorkingDir, nreq.Stream, 0)
+		}, err.Error(), nreq.WorkingDir, nreq.Stream, 0)
 		writeErrorJSON(w, http.StatusBadGateway, "upstream_error", "上游请求失败: "+err.Error())
 		return
 	}
@@ -508,17 +417,17 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		if msg == "" {
 			msg = resp.Status
 		}
-		s.recordChatResult(LogEntry{
-			Timestamp:    start,
+		s.recordChatResult(start, logging.RequestInfo{
 			Method:       r.Method,
 			Path:         r.URL.Path,
 			Model:        nreq.Model,
 			Account:      accLabel,
+			Stream:       nreq.Stream,
 			Status:       resp.StatusCode,
 			DurationMs:   time.Since(start).Milliseconds(),
+			Stage:        "upstream",
 			RequestBytes: reqBytes,
-			Error:        msg,
-		}, nreq.WorkingDir, nreq.Stream, 0)
+		}, msg, nreq.WorkingDir, nreq.Stream, 0)
 		writeErrorJSON(w, resp.StatusCode, "upstream_error", msg)
 		return
 	}
@@ -537,24 +446,30 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		s.store.TouchLastUsed(acc.UserID)
 	}
 	status := http.StatusOK
-	if streamErr != "" && !nreq.Stream {
-		status = http.StatusBadGateway
+	stage := ""
+	if streamErr != "" {
+		if nreq.Stream {
+			stage = "stream"
+		} else {
+			status = http.StatusBadGateway
+			stage = "upstream"
+		}
 	}
-	s.recordChatResult(LogEntry{
-		Timestamp:       start,
+	s.recordChatResult(start, logging.RequestInfo{
 		Method:          r.Method,
 		Path:            r.URL.Path,
 		Model:           nreq.Model,
 		Account:         accLabel,
+		Stream:          nreq.Stream,
 		Status:          status,
 		DurationMs:      time.Since(start).Milliseconds(),
+		Stage:           stage,
 		RequestBytes:    reqBytes,
 		InputTokens:     usage.InputTokens,
 		OutputTokens:    usage.OutputTokens,
 		CacheReadTokens: usage.CacheReadTokens,
 		ReasoningTokens: usage.ReasoningTokens,
-		Error:           streamErr,
-	}, nreq.WorkingDir, nreq.Stream, toolCalls)
+	}, streamErr, nreq.WorkingDir, nreq.Stream, toolCalls)
 }
 
 func firstHeaderOrQuery(r *http.Request, headerKey, queryKey string) string {
