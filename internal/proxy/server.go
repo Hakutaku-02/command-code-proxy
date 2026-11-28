@@ -45,6 +45,7 @@ type LogEntry struct {
 type Stats struct {
 	Running         bool   `json:"running"`
 	ListenAddr      string `json:"listen_addr"`
+	LastError       string `json:"last_error,omitempty"`
 	TotalRequests   int64  `json:"total_requests"`
 	SuccessRequests int64  `json:"success_requests"`
 	FailedRequests  int64  `json:"failed_requests"`
@@ -173,11 +174,17 @@ func (s *Server) Start() error {
 	s.running = true
 	s.stats.Running = true
 	s.stats.ListenAddr = ln.Addr().String()
+	s.stats.LastError = ""
 	s.mu.Unlock()
 
 	s.notify()
 	go func() {
 		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			s.mu.Lock()
+			if s.srv == srv {
+				s.stats.LastError = err.Error()
+			}
+			s.mu.Unlock()
 			s.appendLog(LogEntry{
 				Timestamp: time.Now(),
 				Method:    "SYS",
@@ -204,6 +211,7 @@ func (s *Server) Stop(ctx context.Context) error {
 	if !s.running || srv == nil {
 		s.running = false
 		s.stats.Running = false
+		s.stats.LastError = ""
 		s.mu.Unlock()
 		s.notify()
 		return nil
@@ -212,6 +220,7 @@ func (s *Server) Stop(ctx context.Context) error {
 	s.ln = nil
 	s.running = false
 	s.stats.Running = false
+	s.stats.LastError = ""
 	s.mu.Unlock()
 
 	err := srv.Shutdown(ctx)
