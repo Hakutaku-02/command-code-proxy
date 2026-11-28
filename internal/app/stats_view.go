@@ -127,16 +127,12 @@ func (a *GatewayApp) viewStatsToolbar(c *ui.Context, t *ui.Theme, summary stats.
 	})
 }
 
-func activeTokenSegments(t *ui.Theme, inTok, writeTok, readTok, reasonTok, textOutTok int64, includeZeroCore bool) []tokenSeg {
-	writeCol := t.Accent.Mix(t.Warning, 0.55)
+func activeTokenSegments(t *ui.Theme, inTok, readTok, reasonTok, textOutTok int64, includeZeroCore bool) []tokenSeg {
 	reasonCol := t.Success.Mix(t.Accent, 0.45)
 
-	segs := make([]tokenSeg, 0, 5)
+	segs := make([]tokenSeg, 0, 4)
 	if includeZeroCore || inTok > 0 {
 		segs = append(segs, tokenSeg{label: "新输入", val: inTok, col: t.Accent})
-	}
-	if writeTok > 0 {
-		segs = append(segs, tokenSeg{label: "缓存写入", val: writeTok, col: writeCol})
 	}
 	if includeZeroCore || readTok > 0 {
 		segs = append(segs, tokenSeg{label: "缓存读取", val: readTok, col: t.Warning})
@@ -154,14 +150,14 @@ func (a *GatewayApp) viewTokenBreakdownOverview(c *ui.Context, t *ui.Theme, s st
 	ui.Column(c).Gap(10).Children(func() {
 		ui.Column(c).Padding(12).Gap(8).Border(1, t.Border).Radius(8).Children(func() {
 			ui.Row(c).Wrap().GapX(10).GapY(4).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, "Token 全景拆解").FontSize(14).Bold().Shrink(0)
+				ui.Text(c, "Token 使用拆解").FontSize(14).Bold().Shrink(0)
 				ui.Spacer(c)
-				ui.Textf(c, "全景吞吐 %s · 净消耗 %s",
+				ui.Textf(c, "共吞吐 %s · 净消耗 %s",
 					formatCompactInt(s.TotalProcessedTokens), formatCompactInt(s.TotalTokens)).
 					FontSize(12).TextColor(t.TextMuted).Shrink(0)
 			})
 
-			segs := activeTokenSegments(t, s.InputTokens, s.CacheWriteTokens, s.CacheReadTokens, s.ReasoningTokens, s.TextOutputTokens, true)
+			segs := activeTokenSegments(t, s.InputTokens, s.CacheReadTokens, s.ReasoningTokens, s.TextOutputTokens, true)
 			ui.Box(c.Key("stats-pano-bar")).Height(14).Draw(func(p *ui.Painter, r ui.Rect) {
 				drawSegmentedBar(p, r, 1.0, segs, t.Surface, 4)
 			})
@@ -212,7 +208,7 @@ func (a *GatewayApp) viewTokenTrendCard(c *ui.Context, t *ui.Theme, s stats.Summ
 			ui.Text(c, "Token 趋势与缓存效率").FontSize(14).Bold().Shrink(0)
 			ui.Spacer(c)
 			if a.statsTrendModeIdx == 0 {
-				for _, seg := range activeTokenSegments(t, 1, s.CacheWriteTokens, 1, s.ReasoningTokens, 1, false) {
+				for _, seg := range activeTokenSegments(t, 1, 1, s.ReasoningTokens, 1, false) {
 					legendDot(c, t, seg.label, seg.col)
 				}
 			} else {
@@ -254,7 +250,7 @@ func legendDot(c *ui.Context, t *ui.Theme, label string, col ui.Color) {
 
 func viewTokenBarLegend(c *ui.Context, t *ui.Theme, s stats.Summary) {
 	ui.Row(c).Wrap().GapX(12).GapY(4).AlignItems(ui.Center).Children(func() {
-		for _, seg := range activeTokenSegments(t, 1, s.CacheWriteTokens, 1, s.ReasoningTokens, 1, true) {
+		for _, seg := range activeTokenSegments(t, 1, 1, s.ReasoningTokens, 1, true) {
 			legendDot(c, t, seg.label, seg.col)
 		}
 		legendDot(c, t, "相对最高项差额", t.Surface)
@@ -321,7 +317,7 @@ func drawTokenTrendChart(p *ui.Painter, t *ui.Theme, r ui.Rect, buckets []stats.
 
 	var maxTok int64
 	for _, b := range buckets {
-		sum := b.InputTokens + b.CacheWriteTokens + b.CacheReadTokens + b.TextOutputTokens + b.ReasoningTokens
+		sum := b.InputTokens + b.CacheReadTokens + b.TextOutputTokens + b.ReasoningTokens
 		if sum > maxTok {
 			maxTok = sum
 		}
@@ -358,7 +354,7 @@ func drawTokenTrendChart(p *ui.Painter, t *ui.Theme, r ui.Rect, buckets []stats.
 		}
 
 		curY := plot.Y + plot.H
-		segs := activeTokenSegments(t, b.InputTokens, b.CacheWriteTokens, b.CacheReadTokens, b.ReasoningTokens, b.TextOutputTokens, false)
+		segs := activeTokenSegments(t, b.InputTokens, b.CacheReadTokens, b.ReasoningTokens, b.TextOutputTokens, false)
 		for _, seg := range segs {
 			if seg.val <= 0 {
 				continue
@@ -461,7 +457,7 @@ func drawCacheHitRateChart(p *ui.Painter, t *ui.Theme, r ui.Rect, buckets []stat
 		p.Stroke(ui.Rect{X: tx, Y: ty, W: tipW, H: tipH}, t.Border, 6, 1)
 		p.Text(tx+8, ty+6, fmt.Sprintf("%s · %d 次请求", b.Label, b.Requests), 11, fgCol)
 		p.Text(tx+8, ty+24, fmt.Sprintf("缓存命中率: %.1f%%", b.CacheHitRate*100), 10, t.Warning)
-		p.Text(tx+8, ty+39, fmt.Sprintf("复用 %s / 新输入 %s", formatCompactInt(b.CacheReadTokens), formatCompactInt(b.InputTokens)), 10, fgCol)
+		p.Text(tx+8, ty+39, fmt.Sprintf("复用 %s / 总上文 %s", formatCompactInt(b.CacheReadTokens), formatCompactInt(b.InputTokens+b.CacheReadTokens)), 10, fgCol)
 	}
 }
 
@@ -489,9 +485,6 @@ func drawBucketTooltip(p *ui.Painter, t *ui.Theme, r, plot ui.Rect, b stats.Time
 		fmt.Sprintf("缓存读取: %s", formatCompactInt(b.CacheReadTokens)),
 		fmt.Sprintf("输出: %s", formatCompactInt(b.OutputTokens)),
 	}
-	if b.CacheWriteTokens > 0 {
-		lines = append(lines, fmt.Sprintf("缓存写入: %s", formatCompactInt(b.CacheWriteTokens)))
-	}
 	if b.ReasoningTokens > 0 {
 		lines = append(lines, fmt.Sprintf("思考输出: %s", formatCompactInt(b.ReasoningTokens)))
 	}
@@ -517,14 +510,11 @@ func drawBucketTooltip(p *ui.Painter, t *ui.Theme, r, plot ui.Rect, b stats.Time
 	}
 }
 
-func formatTokenDetailLine(inTok, writeTok, readTok, textOut, reasonTok int64) string {
+func formatTokenDetailLine(inTok, readTok, textOut, reasonTok int64) string {
 	parts := []string{
 		"新输入 " + formatCompactInt(inTok),
+		"缓存读取 " + formatCompactInt(readTok),
 	}
-	if writeTok > 0 {
-		parts = append(parts, "缓存写入 "+formatCompactInt(writeTok))
-	}
-	parts = append(parts, "缓存读取 "+formatCompactInt(readTok))
 	if reasonTok > 0 {
 		parts = append(parts, fmt.Sprintf("输出 %s (含思考 %s)", formatCompactInt(textOut+reasonTok), formatCompactInt(reasonTok)))
 	} else {
@@ -548,28 +538,11 @@ func (a *GatewayApp) viewModelsBreakdownCard(c *ui.Context, t *ui.Theme, s stats
 		viewTokenBarLegend(c, t, s)
 
 		limit := min(len(s.Models), 8)
-		var maxVol int64
-		for _, m := range s.Models[:limit] {
-			vol := m.TotalContextTokens + m.OutputTokens
-			if vol == 0 {
-				vol = m.Requests
-			}
-			if vol > maxVol {
-				maxVol = vol
-			}
-		}
+		maxVol := modelBreakdownMaxVol(s.Models[:limit])
 
 		for i := 0; i < limit; i++ {
 			m := s.Models[i]
-			vol := m.TotalContextTokens + m.OutputTokens
-			if vol == 0 && maxVol > 0 {
-				vol = m.Requests
-			}
-			barRatio := 0.0
-			if maxVol > 0 {
-				barRatio = float64(vol) / float64(maxVol)
-			}
-			segs := activeTokenSegments(t, m.InputTokens, m.CacheWriteTokens, m.CacheReadTokens, m.ReasoningTokens, m.TextOutputTokens, false)
+			barRatio, segs := modelBreakdownBarSpec(t, m, maxVol)
 
 			ui.Column(c.Key(fmt.Sprintf("mstat-%d", i))).Padding(9).Gap(5).Border(1, t.Border).Radius(6).Children(func() {
 				ui.Row(c).Wrap().GapX(8).GapY(4).AlignItems(ui.Center).Children(func() {
@@ -578,8 +551,9 @@ func (a *GatewayApp) viewModelsBreakdownCard(c *ui.Context, t *ui.Theme, s stats
 						ui.Badge(c, fmt.Sprintf("命中 %.1f%%", m.CacheHitRate*100)).TextColor(t.Warning)
 					}
 					ui.Spacer(c)
-					ui.Textf(c, "%d 次 · 净消耗 %s (%.1f%%) · 单次均 %s · 均耗时 %s",
-						m.Requests, formatCompactInt(m.TotalTokens), m.Share*100,
+					ui.Textf(c, "%d 次 · 总吞吐 %s (%.1f%%) · 净消耗 %s · 单次均 %s · 均耗时 %s",
+						m.Requests, formatCompactInt(m.TotalProcessedTokens), m.Share*100,
+						formatCompactInt(m.TotalTokens),
 						formatCompactInt(int64(math.Round(m.AvgContextTokens))), formatMs(m.AvgDurationMs)).
 						FontSize(11).TextColor(t.TextMuted).Shrink(0)
 				})
@@ -588,7 +562,9 @@ func (a *GatewayApp) viewModelsBreakdownCard(c *ui.Context, t *ui.Theme, s stats
 					drawSegmentedBar(p, r, barRatio, segs, t.Surface, 4)
 				})
 
-				ui.Text(c, formatTokenDetailLine(m.InputTokens, m.CacheWriteTokens, m.CacheReadTokens, m.TextOutputTokens, m.ReasoningTokens)).
+				detailLine := formatTokenDetailLine(m.InputTokens, m.CacheReadTokens, m.TextOutputTokens, m.ReasoningTokens) +
+					fmt.Sprintf(" · 缓存命中率 %.1f%%", m.CacheHitRate*100)
+				ui.Text(c, detailLine).
 					FontSize(11).TextColor(t.TextMuted)
 			})
 		}
@@ -597,6 +573,33 @@ func (a *GatewayApp) viewModelsBreakdownCard(c *ui.Context, t *ui.Theme, s stats
 				FontSize(11).TextColor(t.TextMuted)
 		}
 	})
+}
+
+func modelBreakdownMaxVol(list []stats.ModelStat) int64 {
+	var maxVol int64
+	for _, m := range list {
+		vol := m.TotalProcessedTokens
+		if vol == 0 {
+			vol = m.Requests
+		}
+		if vol > maxVol {
+			maxVol = vol
+		}
+	}
+	return maxVol
+}
+
+func modelBreakdownBarSpec(t *ui.Theme, m stats.ModelStat, maxVol int64) (float64, []tokenSeg) {
+	vol := m.TotalProcessedTokens
+	if vol == 0 && maxVol > 0 {
+		vol = m.Requests
+	}
+	ratio := 0.0
+	if maxVol > 0 {
+		ratio = float64(vol) / float64(maxVol)
+	}
+	segs := activeTokenSegments(t, m.InputTokens, m.CacheReadTokens, m.ReasoningTokens, m.TextOutputTokens, false)
+	return ratio, segs
 }
 
 func (a *GatewayApp) viewProjectsCard(c *ui.Context, t *ui.Theme, s stats.Summary) {
@@ -628,7 +631,7 @@ func (a *GatewayApp) viewProjectsCard(c *ui.Context, t *ui.Theme, s stats.Summar
 			if isSelected {
 				borderCol = t.Accent
 			}
-			segs := activeTokenSegments(t, proj.InputTokens, proj.CacheWriteTokens, proj.CacheReadTokens, proj.ReasoningTokens, proj.TextOutputTokens, false)
+			segs := activeTokenSegments(t, proj.InputTokens, proj.CacheReadTokens, proj.ReasoningTokens, proj.TextOutputTokens, false)
 			ratio := 0.0
 			if maxVal > 0 {
 				ratio = projectSortMetric(proj, stats.ProjectSort(a.statsProjectSort)) / maxVal
@@ -660,7 +663,7 @@ func (a *GatewayApp) viewProjectsCard(c *ui.Context, t *ui.Theme, s stats.Summar
 				ui.Box(c.Key(fmt.Sprintf("proj-bar-%d", i))).Height(7).Draw(func(p *ui.Painter, r ui.Rect) {
 					drawSegmentedBar(p, r, ratio, segs, t.Surface, 3)
 				})
-				ui.Text(c, formatTokenDetailLine(proj.InputTokens, proj.CacheWriteTokens, proj.CacheReadTokens, proj.TextOutputTokens, proj.ReasoningTokens)).
+				ui.Text(c, formatTokenDetailLine(proj.InputTokens, proj.CacheReadTokens, proj.TextOutputTokens, proj.ReasoningTokens)).
 					FontSize(11).TextColor(t.TextMuted)
 			})
 			if row.Clicked() {
@@ -711,7 +714,7 @@ func (a *GatewayApp) viewTopRequestsCard(c *ui.Context, t *ui.Theme, s stats.Sum
 					ui.Textf(c, "%s · %d 工具", formatMs(float64(tr.DurationMs)), tr.ToolCalls).
 						FontSize(11).TextColor(t.TextMuted).Shrink(0)
 				})
-				ui.Text(c, formatTokenDetailLine(tr.InputTokens, tr.CacheWriteTokens, tr.CacheReadTokens, tr.TextOutputTokens, tr.ReasoningTokens)).
+				ui.Text(c, formatTokenDetailLine(tr.InputTokens, tr.CacheReadTokens, tr.TextOutputTokens, tr.ReasoningTokens)).
 					FontSize(11).TextColor(t.TextMuted)
 			})
 		}
