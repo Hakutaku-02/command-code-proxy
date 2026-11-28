@@ -11,13 +11,20 @@ import (
 	"cmdc-proxy/internal/stats"
 )
 
+type tokenSeg struct {
+	label string
+	val   int64
+	col   ui.Color
+}
+
 func (a *GatewayApp) currentStatsSummary() stats.Summary {
 	if a.statsStore == nil {
 		return stats.Summary{}
 	}
 	events, ver := a.statsStore.Snapshot()
 	now := time.Now()
-	cacheKey := fmt.Sprintf("%d|%s|%d|%s", a.statsRangeIdx, a.statsProjectDir, a.statsProjectSort, now.Format("2006-01-02 15"))
+	cacheKey := fmt.Sprintf("%d|%s|%d|%d|%s",
+		a.statsRangeIdx, a.statsProjectDir, a.statsProjectSort, a.statsTopSortIdx, now.Format("2006-01-02 15"))
 	if a.cachedStatsVer == ver && a.cachedStatsKey == cacheKey {
 		return a.cachedSummary
 	}
@@ -25,6 +32,7 @@ func (a *GatewayApp) currentStatsSummary() stats.Summary {
 		Range:       stats.TimeRange(a.statsRangeIdx),
 		ProjectDir:  a.statsProjectDir,
 		ProjectSort: stats.ProjectSort(a.statsProjectSort),
+		TopSort:     stats.TopSort(a.statsTopSortIdx),
 		Now:         now,
 	})
 	a.cachedStatsVer = ver
@@ -50,23 +58,21 @@ func (a *GatewayApp) viewStatsTab(c *ui.Context, t *ui.Theme) {
 
 		ui.Scroll(c.Key("stats-scroll")).Grow(1).Children(func() {
 			ui.Column(c).Gap(12).Padding(0, 4, 8, 0).Children(func() {
-				a.viewStatsKPIs(c, t, summary)
+				a.viewTokenBreakdownOverview(c, t, summary)
 				a.viewTokenTrendCard(c, t, summary)
-				ui.Row(c).Gap(12).Children(func() {
-					a.viewModelsBreakdownCard(c, t, summary)
-					a.viewHealthCard(c, t, summary)
-				})
+				a.viewModelsBreakdownCard(c, t, summary)
 				a.viewProjectsCard(c, t, summary)
+				a.viewTopRequestsCard(c, t, summary)
+				a.viewCompactHealthBar(c, t, summary)
 			})
 		})
 	})
 }
 
 func (a *GatewayApp) viewStatsToolbar(c *ui.Context, t *ui.Theme, summary stats.Summary) {
-	ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+	ui.Row(c).Wrap().GapX(8).GapY(8).AlignItems(ui.Center).Children(func() {
 		ui.Segmented(c.Key("stats-range"), &a.statsRangeIdx, "今天", "近 7 天", "近 30 天", "全部")
 
-		// 构建项目筛选选项（保持全部项目 + 按请求量排序的各项目）
 		const allProjectsLabel = "全部项目"
 		optLabels := []string{allProjectsLabel}
 		dirByLabel := map[string]string{allProjectsLabel: ""}
@@ -87,7 +93,7 @@ func (a *GatewayApp) viewStatsToolbar(c *ui.Context, t *ui.Theme, summary stats.
 			a.statsProjectDir = dirByLabel[selectedLabel]
 		}
 		if a.statsProjectDir != "" {
-			if ui.Button(c.Key("stats-proj-clear"), "全部项目").Clicked() {
+			if ui.Button(c.Key("stats-proj-clear"), "全部项目").Shrink(0).Clicked() {
 				a.statsProjectDir = ""
 			}
 		}
@@ -95,48 +101,100 @@ func (a *GatewayApp) viewStatsToolbar(c *ui.Context, t *ui.Theme, summary stats.
 		ui.Spacer(c)
 
 		if a.statsConfirmClear {
-			ui.Text(c, "清空全部历史？").FontSize(12).TextColor(t.Danger)
-			if ui.Button(c.Key("stats-clear-yes"), "确认清空").Clicked() {
-				a.statsConfirmClear = false
-				if a.statsStore != nil {
-					if err := a.statsStore.Clear(); err != nil {
-						a.setNotice("清空统计失败: "+err.Error(), true)
-					} else {
-						a.statsProjectDir = ""
-						a.setNotice("已清空全部历史统计数据", false)
+			ui.Row(c).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
+				ui.Text(c, "清空全部历史？").FontSize(12).TextColor(t.Danger).Shrink(0)
+				if ui.Button(c.Key("stats-clear-yes"), "确认清空").Shrink(0).Clicked() {
+					a.statsConfirmClear = false
+					if a.statsStore != nil {
+						if err := a.statsStore.Clear(); err != nil {
+							a.setNotice("清空统计失败: "+err.Error(), true)
+						} else {
+							a.statsProjectDir = ""
+							a.setNotice("已清空全部历史统计数据", false)
+						}
 					}
 				}
-			}
-			if ui.Button(c.Key("stats-clear-no"), "取消").Clicked() {
-				a.statsConfirmClear = false
-			}
+				if ui.Button(c.Key("stats-clear-no"), "取消").Shrink(0).Clicked() {
+					a.statsConfirmClear = false
+				}
+			})
 		} else {
 			hasData := summary.TotalRequests > 0 || len(summary.ProjectOptions) > 0
-			if ui.Button(c.Key("stats-clear-ask"), "清空统计").Disabled(!hasData).Clicked() {
+			if ui.Button(c.Key("stats-clear-ask"), "清空统计").Shrink(0).Disabled(!hasData).Clicked() {
 				a.statsConfirmClear = true
 			}
 		}
 	})
 }
 
-func (a *GatewayApp) viewStatsKPIs(c *ui.Context, t *ui.Theme, s stats.Summary) {
-	ui.Row(c).Gap(10).Children(func() {
-		kpiSubCard(c, t, "请求总量",
-			formatCompactInt(s.TotalRequests),
-			fmt.Sprintf("成功 %d · 失败 %d · 成功率 %.1f%%", s.SuccessRequests, s.FailedRequests, s.SuccessRate*100),
-			t.Accent)
-		kpiSubCard(c, t, "Token 总消耗",
-			formatCompactInt(s.TotalTokens),
-			fmt.Sprintf("输入 %s · 输出 %s", formatCompactInt(s.InputTokens), formatCompactInt(s.OutputTokens)),
-			t.Success)
-		kpiSubCard(c, t, "缓存读取节省",
-			formatCompactInt(s.CacheReadTokens),
-			fmt.Sprintf("缓存命中率 %.1f%%", s.CacheHitRate*100),
-			t.Warning)
-		kpiSubCard(c, t, "平均响应耗时",
-			formatMs(s.AvgDurationMs),
-			fmt.Sprintf("P95 %dms · 工具调用 %d 次", s.P95DurationMs, s.TotalToolCalls),
-			t.Text)
+func activeTokenSegments(t *ui.Theme, inTok, writeTok, readTok, reasonTok, textOutTok int64, includeZeroCore bool) []tokenSeg {
+	writeCol := t.Accent.Mix(t.Warning, 0.55)
+	reasonCol := t.Success.Mix(t.Accent, 0.45)
+
+	segs := make([]tokenSeg, 0, 5)
+	if includeZeroCore || inTok > 0 {
+		segs = append(segs, tokenSeg{label: "新输入", val: inTok, col: t.Accent})
+	}
+	if writeTok > 0 {
+		segs = append(segs, tokenSeg{label: "缓存写入", val: writeTok, col: writeCol})
+	}
+	if includeZeroCore || readTok > 0 {
+		segs = append(segs, tokenSeg{label: "缓存读取", val: readTok, col: t.Warning})
+	}
+	if reasonTok > 0 {
+		segs = append(segs, tokenSeg{label: "思考", val: reasonTok, col: reasonCol})
+	}
+	if includeZeroCore || textOutTok > 0 {
+		segs = append(segs, tokenSeg{label: "正文输出", val: textOutTok, col: t.Success})
+	}
+	return segs
+}
+
+func (a *GatewayApp) viewTokenBreakdownOverview(c *ui.Context, t *ui.Theme, s stats.Summary) {
+	ui.Column(c).Gap(10).Children(func() {
+		ui.Column(c).Padding(12).Gap(8).Border(1, t.Border).Radius(8).Children(func() {
+			ui.Row(c).Wrap().GapX(10).GapY(4).AlignItems(ui.Center).Children(func() {
+				ui.Text(c, "Token 全景拆解").FontSize(14).Bold().Shrink(0)
+				ui.Spacer(c)
+				ui.Textf(c, "全景吞吐 %s · 净消耗 %s",
+					formatCompactInt(s.TotalProcessedTokens), formatCompactInt(s.TotalTokens)).
+					FontSize(12).TextColor(t.TextMuted).Shrink(0)
+			})
+
+			segs := activeTokenSegments(t, s.InputTokens, s.CacheWriteTokens, s.CacheReadTokens, s.ReasoningTokens, s.TextOutputTokens, true)
+			ui.Box(c.Key("stats-pano-bar")).Height(14).Draw(func(p *ui.Painter, r ui.Rect) {
+				drawSegmentedBar(p, r, 1.0, segs, t.Surface, 4)
+			})
+
+			ui.Row(c).Wrap().GapX(14).GapY(6).AlignItems(ui.Center).Children(func() {
+				for _, seg := range segs {
+					pct := 0.0
+					if s.TotalProcessedTokens > 0 {
+						pct = float64(seg.val) / float64(s.TotalProcessedTokens) * 100
+					}
+					legendDot(c, t, fmt.Sprintf("%s %s (%.1f%%)", seg.label, formatCompactInt(seg.val), pct), seg.col)
+				}
+			})
+		})
+
+		ratioVal := "—"
+		if s.OutputTokens > 0 {
+			ratioVal = fmt.Sprintf("%.1f : 1", s.InputOutputRatio)
+		}
+		ui.Row(c).Gap(10).AlignItems(ui.Stretch).Children(func() {
+			kpiSubCard(c, t, "上下文命中率",
+				fmt.Sprintf("%.1f%%", s.CacheHitRate*100),
+				fmt.Sprintf("缓存复用 %s / 总上下文 %s", formatCompactInt(s.CacheReadTokens), formatCompactInt(s.TotalContextTokens)),
+				t.Warning)
+			kpiSubCard(c, t, "单次平均体量",
+				formatCompactInt(int64(math.Round(s.AvgContextPerReq)))+" 上文",
+				fmt.Sprintf("平均输出 %s · 共 %d 次请求", formatCompactInt(int64(math.Round(s.AvgOutputPerReq))), s.TotalRequests),
+				t.Accent)
+			kpiSubCard(c, t, "输入 / 输出比",
+				ratioVal,
+				fmt.Sprintf("总上下文 %s · 总输出 %s", formatCompactInt(s.TotalContextTokens), formatCompactInt(s.OutputTokens)),
+				t.Success)
+		})
 	})
 }
 
@@ -150,12 +208,17 @@ func kpiSubCard(c *ui.Context, t *ui.Theme, title, value, sub string, valColor u
 
 func (a *GatewayApp) viewTokenTrendCard(c *ui.Context, t *ui.Theme, s stats.Summary) {
 	ui.Column(c).Padding(12).Gap(8).Border(1, t.Border).Radius(8).Children(func() {
-		ui.Row(c).Gap(12).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, "Token 消耗趋势").FontSize(14).Bold()
+		ui.Row(c).Wrap().GapX(10).GapY(6).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, "Token 趋势与缓存效率").FontSize(14).Bold().Shrink(0)
 			ui.Spacer(c)
-			legendDot(c, t, "输入", t.Accent)
-			legendDot(c, t, "输出", t.Success)
-			legendDot(c, t, "缓存读取", t.Warning)
+			if a.statsTrendModeIdx == 0 {
+				for _, seg := range activeTokenSegments(t, 1, s.CacheWriteTokens, 1, s.ReasoningTokens, 1, false) {
+					legendDot(c, t, seg.label, seg.col)
+				}
+			} else {
+				legendDot(c, t, "缓存命中率 (%)", t.Warning)
+			}
+			ui.Segmented(c.Key("stats-trend-mode"), &a.statsTrendModeIdx, "用量构成", "缓存命中率")
 		})
 
 		if len(s.Buckets) == 0 {
@@ -168,17 +231,77 @@ func (a *GatewayApp) viewTokenTrendCard(c *ui.Context, t *ui.Theme, s stats.Summ
 		chartBox := ui.Box(c.Key("stats-trend-chart")).Height(196)
 		px, py, over := chartBox.PointerPosition()
 		buckets := s.Buckets
+		mode := a.statsTrendModeIdx
 		chartBox.Draw(func(p *ui.Painter, r ui.Rect) {
-			drawTokenTrendChart(p, t, r, buckets, px, py, over)
+			if mode == 1 {
+				drawCacheHitRateChart(p, t, r, buckets, px, py, over)
+			} else {
+				drawTokenTrendChart(p, t, r, buckets, px, py, over)
+			}
 		})
 	})
 }
 
 func legendDot(c *ui.Context, t *ui.Theme, label string, col ui.Color) {
-	ui.Row(c).Gap(5).AlignItems(ui.Center).Children(func() {
-		ui.Box(c).Size(10, 10).Background(col).Radius(3)
-		ui.Text(c, label).FontSize(11).TextColor(t.TextMuted)
+	ui.Row(c).Gap(5).AlignItems(ui.Center).Shrink(0).Children(func() {
+		swatch := ui.Box(c).Size(10, 10).Background(col).Radius(3)
+		if col == t.Surface {
+			swatch.Border(1, t.Border)
+		}
+		ui.Text(c, label).FontSize(11).TextColor(t.TextMuted).Shrink(0)
 	})
+}
+
+func viewTokenBarLegend(c *ui.Context, t *ui.Theme, s stats.Summary) {
+	ui.Row(c).Wrap().GapX(12).GapY(4).AlignItems(ui.Center).Children(func() {
+		for _, seg := range activeTokenSegments(t, 1, s.CacheWriteTokens, 1, s.ReasoningTokens, 1, true) {
+			legendDot(c, t, seg.label, seg.col)
+		}
+		legendDot(c, t, "相对最高项差额", t.Surface)
+	})
+}
+
+func drawSegmentedBar(p *ui.Painter, r ui.Rect, widthRatio float64, segs []tokenSeg, trackCol ui.Color, radius float32) {
+	if r.W <= 2 || r.H <= 2 {
+		return
+	}
+	p.Fill(r, trackCol, radius)
+	var total int64
+	for _, s := range segs {
+		if s.val > 0 {
+			total += s.val
+		}
+	}
+	if total <= 0 || widthRatio <= 0 {
+		return
+	}
+	if widthRatio > 1 {
+		widthRatio = 1
+	}
+	fillW := r.W * float32(widthRatio)
+	if fillW < 4 {
+		fillW = 4
+	}
+	curX := r.X
+	endX := r.X + fillW
+	for i, s := range segs {
+		if s.val <= 0 {
+			continue
+		}
+		segW := fillW * float32(float64(s.val)/float64(total))
+		if i == len(segs)-1 || curX+segW > endX {
+			segW = endX - curX
+		}
+		if segW <= 0.5 {
+			continue
+		}
+		segRad := float32(0)
+		if curX == r.X || curX+segW >= endX-0.5 {
+			segRad = radius
+		}
+		p.Fill(ui.Rect{X: curX, Y: r.Y, W: segW, H: r.H}, s.col, segRad)
+		curX += segW
+	}
 }
 
 func drawTokenTrendChart(p *ui.Painter, t *ui.Theme, r ui.Rect, buckets []stats.TimeBucket, px, py float32, over bool) {
@@ -198,7 +321,7 @@ func drawTokenTrendChart(p *ui.Painter, t *ui.Theme, r ui.Rect, buckets []stats.
 
 	var maxTok int64
 	for _, b := range buckets {
-		sum := b.InputTokens + b.OutputTokens + b.CacheReadTokens
+		sum := b.InputTokens + b.CacheWriteTokens + b.CacheReadTokens + b.TextOutputTokens + b.ReasoningTokens
 		if sum > maxTok {
 			maxTok = sum
 		}
@@ -227,30 +350,16 @@ func drawTokenTrendChart(p *ui.Painter, t *ui.Theme, r ui.Rect, buckets []stats.
 		}
 	}
 
-	labelStep := 1
-	if n > 18 {
-		labelStep = 4
-	} else if n > 10 {
-		labelStep = 2
-	}
-
+	labelStep := bucketLabelStep(n)
 	for i, b := range buckets {
 		cx := plot.X + (float32(i)+0.5)*slotW
 		if i == hoverIdx {
 			p.Fill(ui.Rect{X: plot.X + float32(i)*slotW, Y: plot.Y, W: slotW, H: plot.H}, t.SurfaceHover, 4)
 		}
 
-		// 从底部往上堆叠：输入 -> 输出 -> 缓存读取
 		curY := plot.Y + plot.H
-		segments := []struct {
-			val int64
-			col ui.Color
-		}{
-			{b.InputTokens, t.Accent},
-			{b.OutputTokens, t.Success},
-			{b.CacheReadTokens, t.Warning},
-		}
-		for _, seg := range segments {
+		segs := activeTokenSegments(t, b.InputTokens, b.CacheWriteTokens, b.CacheReadTokens, b.ReasoningTokens, b.TextOutputTokens, false)
+		for _, seg := range segs {
 			if seg.val <= 0 {
 				continue
 			}
@@ -266,10 +375,7 @@ func drawTokenTrendChart(p *ui.Painter, t *ui.Theme, r ui.Rect, buckets []stats.
 		}
 
 		if i%labelStep == 0 || i == n-1 {
-			lblX := cx - float32(len(b.Label))*2.7
-			if lblX < plot.X {
-				lblX = plot.X
-			}
+			lblX := max(cx-float32(len(b.Label))*2.7, plot.X)
 			p.Text(lblX, plot.Y+plot.H+6, b.Label, 10, t.TextMuted)
 		}
 	}
@@ -279,92 +385,211 @@ func drawTokenTrendChart(p *ui.Painter, t *ui.Theme, r ui.Rect, buckets []stats.
 	}
 }
 
+func drawCacheHitRateChart(p *ui.Painter, t *ui.Theme, r ui.Rect, buckets []stats.TimeBucket, px, py float32, over bool) {
+	if r.W <= 60 || r.H <= 50 || len(buckets) == 0 {
+		return
+	}
+	const (
+		padL float32 = 46
+		padR float32 = 12
+		padT float32 = 12
+		padB float32 = 24
+	)
+	plot := ui.Rect{X: r.X + padL, Y: r.Y + padT, W: r.W - padL - padR, H: r.H - padT - padB}
+	if plot.W <= 10 || plot.H <= 10 {
+		return
+	}
+
+	gridCol := t.Border.Mix(t.Background, 0.4)
+	for step := 0; step <= 4; step++ {
+		frac := float32(step) / 4.0
+		y := plot.Y + plot.H - frac*plot.H
+		p.Line(plot.X, y, plot.X+plot.W, y, 1, gridCol)
+		p.Text(r.X+2, y-6, fmt.Sprintf("%.0f%%", frac*100), 10, t.TextMuted)
+	}
+
+	n := len(buckets)
+	slotW := plot.W / float32(n)
+	hoverIdx := -1
+	if over && px >= padL && px <= padL+plot.W && py >= 0 && py <= r.H {
+		idx := int((px - padL) / slotW)
+		if idx >= 0 && idx < n {
+			hoverIdx = idx
+		}
+	}
+
+	var line ui.Path
+	ptsX := make([]float32, n)
+	ptsY := make([]float32, n)
+	for i, b := range buckets {
+		cx := plot.X + (float32(i)+0.5)*slotW
+		cy := plot.Y + plot.H - float32(b.CacheHitRate)*plot.H
+		ptsX[i], ptsY[i] = cx, cy
+		if i == 0 {
+			line.MoveTo(cx, cy)
+		} else {
+			line.LineTo(cx, cy)
+		}
+	}
+	p.StrokePath(&line, 2, t.Warning)
+
+	labelStep := bucketLabelStep(n)
+	for i, b := range buckets {
+		if b.Requests > 0 {
+			p.Fill(ui.Rect{X: ptsX[i] - 3, Y: ptsY[i] - 3, W: 6, H: 6}, t.Warning, 3)
+		}
+		if i%labelStep == 0 || i == n-1 {
+			lblX := max(ptsX[i]-float32(len(b.Label))*2.7, plot.X)
+			p.Text(lblX, plot.Y+plot.H+6, b.Label, 10, t.TextMuted)
+		}
+	}
+
+	if hoverIdx >= 0 {
+		b := buckets[hoverIdx]
+		p.Line(ptsX[hoverIdx], plot.Y, ptsX[hoverIdx], plot.Y+plot.H, 1, t.Border)
+		p.Fill(ui.Rect{X: ptsX[hoverIdx] - 4, Y: ptsY[hoverIdx] - 4, W: 8, H: 8}, t.Warning, 4)
+
+		const tipW, tipH float32 = 186, 56
+		tx := ptsX[hoverIdx] + 10
+		if tx+tipW > r.X+r.W-4 {
+			tx = ptsX[hoverIdx] - tipW - 10
+		}
+		tx = max(tx, r.X+4)
+		ty := plot.Y + 4
+		bgCol, fgCol := tooltipPalette(t)
+		p.Fill(ui.Rect{X: tx, Y: ty, W: tipW, H: tipH}, bgCol, 6)
+		p.Stroke(ui.Rect{X: tx, Y: ty, W: tipW, H: tipH}, t.Border, 6, 1)
+		p.Text(tx+8, ty+6, fmt.Sprintf("%s · %d 次请求", b.Label, b.Requests), 11, fgCol)
+		p.Text(tx+8, ty+24, fmt.Sprintf("缓存命中率: %.1f%%", b.CacheHitRate*100), 10, t.Warning)
+		p.Text(tx+8, ty+39, fmt.Sprintf("复用 %s / 新输入 %s", formatCompactInt(b.CacheReadTokens), formatCompactInt(b.InputTokens)), 10, fgCol)
+	}
+}
+
+func bucketLabelStep(n int) int {
+	if n > 18 {
+		return 4
+	}
+	if n > 10 {
+		return 2
+	}
+	return 1
+}
+
+func tooltipPalette(t *ui.Theme) (bg, fg ui.Color) {
+	if t.Dark {
+		return t.SurfaceHover, t.Text
+	}
+	return t.Text, t.Background
+}
+
 func drawBucketTooltip(p *ui.Painter, t *ui.Theme, r, plot ui.Rect, b stats.TimeBucket, idx int, slotW float32) {
-	const tipW, tipH float32 = 178, 78
+	lines := []string{
+		fmt.Sprintf("%s · %d 次请求", b.Label, b.Requests),
+		fmt.Sprintf("新输入: %s", formatCompactInt(b.InputTokens)),
+		fmt.Sprintf("缓存读取: %s", formatCompactInt(b.CacheReadTokens)),
+		fmt.Sprintf("输出: %s", formatCompactInt(b.OutputTokens)),
+	}
+	if b.CacheWriteTokens > 0 {
+		lines = append(lines, fmt.Sprintf("缓存写入: %s", formatCompactInt(b.CacheWriteTokens)))
+	}
+	if b.ReasoningTokens > 0 {
+		lines = append(lines, fmt.Sprintf("思考输出: %s", formatCompactInt(b.ReasoningTokens)))
+	}
+
+	const tipW float32 = 178
+	tipH := float32(16 + len(lines)*16)
 	tx := plot.X + (float32(idx)+0.5)*slotW + 10
 	if tx+tipW > r.X+r.W-4 {
 		tx = plot.X + (float32(idx)+0.5)*slotW - tipW - 10
 	}
-	if tx < r.X+4 {
-		tx = r.X + 4
-	}
+	tx = max(tx, r.X+4)
 	ty := plot.Y + 4
 
-	bgCol := t.Text
-	fgCol := t.Background
-	if t.Dark {
-		bgCol = t.SurfaceHover
-		fgCol = t.Text
-	}
+	bgCol, fgCol := tooltipPalette(t)
 	p.Fill(ui.Rect{X: tx, Y: ty, W: tipW, H: tipH}, bgCol, 6)
 	p.Stroke(ui.Rect{X: tx, Y: ty, W: tipW, H: tipH}, t.Border, 6, 1)
-	p.Text(tx+8, ty+6, fmt.Sprintf("%s · %d 次请求", b.Label, b.Requests), 11, fgCol)
-	p.Text(tx+8, ty+24, fmt.Sprintf("输入: %s", formatCompactInt(b.InputTokens)), 10, fgCol)
-	p.Text(tx+8, ty+40, fmt.Sprintf("输出: %s", formatCompactInt(b.OutputTokens)), 10, fgCol)
-	p.Text(tx+8, ty+56, fmt.Sprintf("缓存读取: %s", formatCompactInt(b.CacheReadTokens)), 10, fgCol)
+	for i, line := range lines {
+		sz := float32(10)
+		if i == 0 {
+			sz = 11
+		}
+		p.Text(tx+8, ty+6+float32(i)*16, line, sz, fgCol)
+	}
+}
+
+func formatTokenDetailLine(inTok, writeTok, readTok, textOut, reasonTok int64) string {
+	parts := []string{
+		"新输入 " + formatCompactInt(inTok),
+	}
+	if writeTok > 0 {
+		parts = append(parts, "缓存写入 "+formatCompactInt(writeTok))
+	}
+	parts = append(parts, "缓存读取 "+formatCompactInt(readTok))
+	if reasonTok > 0 {
+		parts = append(parts, fmt.Sprintf("输出 %s (含思考 %s)", formatCompactInt(textOut+reasonTok), formatCompactInt(reasonTok)))
+	} else {
+		parts = append(parts, "输出 "+formatCompactInt(textOut))
+	}
+	return strings.Join(parts, " · ")
 }
 
 func (a *GatewayApp) viewModelsBreakdownCard(c *ui.Context, t *ui.Theme, s stats.Summary) {
-	ui.Column(c).Grow(1).Padding(12).Gap(8).Border(1, t.Border).Radius(8).Children(func() {
-		ui.Row(c).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, "模型用量排行").FontSize(14).Bold()
+	ui.Column(c).Padding(12).Gap(8).Border(1, t.Border).Radius(8).Children(func() {
+		ui.Row(c).Wrap().GapX(10).GapY(4).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, "模型 Token 拆解").FontSize(14).Bold().Shrink(0)
 			ui.Spacer(c)
-			ui.Textf(c, "共 %d 款模型", len(s.Models)).FontSize(11).TextColor(t.TextMuted)
+			ui.Textf(c, "共 %d 款模型", len(s.Models)).FontSize(11).TextColor(t.TextMuted).Shrink(0)
 		})
 
 		if len(s.Models) == 0 {
 			ui.Text(c, "当前筛选范围内无模型调用记录").FontSize(12).TextColor(t.TextMuted)
 			return
 		}
+		viewTokenBarLegend(c, t, s)
 
-		limit := len(s.Models)
-		if limit > 8 {
-			limit = 8
-		}
-		maxModelTok := s.Models[0].TotalTokens
-		if maxModelTok == 0 {
-			maxModelTok = s.Models[0].Requests
+		limit := min(len(s.Models), 8)
+		var maxVol int64
+		for _, m := range s.Models[:limit] {
+			vol := m.TotalContextTokens + m.OutputTokens
+			if vol == 0 {
+				vol = m.Requests
+			}
+			if vol > maxVol {
+				maxVol = vol
+			}
 		}
 
 		for i := 0; i < limit; i++ {
 			m := s.Models[i]
-			ui.Column(c.Key(fmt.Sprintf("mstat-%d", i))).Gap(3).Children(func() {
-				ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-					ui.Text(c, m.Model).FontSize(12).Bold()
+			vol := m.TotalContextTokens + m.OutputTokens
+			if vol == 0 && maxVol > 0 {
+				vol = m.Requests
+			}
+			barRatio := 0.0
+			if maxVol > 0 {
+				barRatio = float64(vol) / float64(maxVol)
+			}
+			segs := activeTokenSegments(t, m.InputTokens, m.CacheWriteTokens, m.CacheReadTokens, m.ReasoningTokens, m.TextOutputTokens, false)
+
+			ui.Column(c.Key(fmt.Sprintf("mstat-%d", i))).Padding(9).Gap(5).Border(1, t.Border).Radius(6).Children(func() {
+				ui.Row(c).Wrap().GapX(8).GapY(4).AlignItems(ui.Center).Children(func() {
+					ui.Text(c, m.Model).FontSize(12).Bold().Shrink(0)
+					if m.TotalContextTokens > 0 {
+						ui.Badge(c, fmt.Sprintf("命中 %.1f%%", m.CacheHitRate*100)).TextColor(t.Warning)
+					}
 					ui.Spacer(c)
-					ui.Textf(c, "%d 次 · %s (%.1f%%)", m.Requests, formatCompactInt(m.TotalTokens), m.Share*100).
-						FontSize(11).TextColor(t.TextMuted)
+					ui.Textf(c, "%d 次 · 净消耗 %s (%.1f%%) · 单次均 %s · 均耗时 %s",
+						m.Requests, formatCompactInt(m.TotalTokens), m.Share*100,
+						formatCompactInt(int64(math.Round(m.AvgContextTokens))), formatMs(m.AvgDurationMs)).
+						FontSize(11).TextColor(t.TextMuted).Shrink(0)
 				})
-				barRatio := float64(0)
-				if maxModelTok > 0 {
-					num := m.TotalTokens
-					if m.TotalTokens == 0 && s.TotalTokens == 0 {
-						num = m.Requests
-					}
-					barRatio = float64(num) / float64(maxModelTok)
-				}
-				inRatio := float64(1)
-				if m.TotalTokens > 0 {
-					inRatio = float64(m.InputTokens) / float64(m.TotalTokens)
-				}
+
 				ui.Box(c.Key(fmt.Sprintf("mbar-%d", i))).Height(8).Draw(func(p *ui.Painter, r ui.Rect) {
-					p.Fill(r, t.Surface, 4)
-					fillW := r.W * float32(barRatio)
-					if fillW <= 0 {
-						return
-					}
-					if fillW < 4 {
-						fillW = 4
-					}
-					inW := fillW * float32(inRatio)
-					outW := fillW - inW
-					if inW > 0 {
-						p.Fill(ui.Rect{X: r.X, Y: r.Y, W: inW, H: r.H}, t.Accent, 4)
-					}
-					if outW > 0 {
-						p.Fill(ui.Rect{X: r.X + inW, Y: r.Y, W: outW, H: r.H}, t.Success, 4)
-					}
+					drawSegmentedBar(p, r, barRatio, segs, t.Surface, 4)
 				})
+
+				ui.Text(c, formatTokenDetailLine(m.InputTokens, m.CacheWriteTokens, m.CacheReadTokens, m.TextOutputTokens, m.ReasoningTokens)).
+					FontSize(11).TextColor(t.TextMuted)
 			})
 		}
 		if len(s.Models) > limit {
@@ -374,85 +599,24 @@ func (a *GatewayApp) viewModelsBreakdownCard(c *ui.Context, t *ui.Theme, s stats
 	})
 }
 
-func (a *GatewayApp) viewHealthCard(c *ui.Context, t *ui.Theme, s stats.Summary) {
-	ui.Column(c).Width(330).Padding(12).Gap(10).Border(1, t.Border).Radius(8).Children(func() {
-		ui.Text(c, "请求健康度与延迟").FontSize(14).Bold()
-
-		ui.Row(c).Gap(14).AlignItems(ui.Center).Children(func() {
-			ui.Box(c.Key("health-donut")).Size(86, 86).Draw(func(p *ui.Painter, r ui.Rect) {
-				cx := r.X + r.W/2
-				cy := r.Y + r.H/2
-				rad := min(r.W, r.H)/2 - 8
-				const strokeW float32 = 10
-
-				var bg ui.Path
-				bg.Circle(cx, cy, rad).Cap(ui.ButtCap)
-				p.StrokePath(&bg, strokeW, t.Surface)
-
-				if s.TotalRequests > 0 {
-					sr := float32(s.SuccessRate)
-					if sr > 0 {
-						var okArc ui.Path
-						okArc.Circle(cx, cy, rad).Cap(ui.ButtCap).Trim(0, sr)
-						p.StrokePath(&okArc, strokeW, t.Success)
-					}
-					if sr < 1 {
-						var errArc ui.Path
-						errArc.Circle(cx, cy, rad).Cap(ui.ButtCap).Trim(sr, 1)
-						p.StrokePath(&errArc, strokeW, t.Danger)
-					}
-				}
-				pctText := fmt.Sprintf("%.0f%%", s.SuccessRate*100)
-				p.Text(cx-float32(len(pctText))*4.2, cy-7, pctText, 13, t.Text)
-			})
-
-			ui.Column(c).Grow(1).Gap(4).Children(func() {
-				ui.Textf(c, "成功 / 失败：%d / %d", s.SuccessRequests, s.FailedRequests).FontSize(12)
-				ui.Textf(c, "流式占比：%.1f%% (%d 次)", s.StreamRate*100, s.StreamRequests).FontSize(12).TextColor(t.TextMuted)
-				ui.Textf(c, "P50 耗时：%dms", s.P50DurationMs).FontSize(12).TextColor(t.TextMuted)
-				ui.Textf(c, "P95 耗时：%dms", s.P95DurationMs).FontSize(12).TextColor(t.TextMuted)
-			})
-		})
-
-		ui.Divider(c)
-		ui.Text(c, "异常与状态分布").FontSize(12).Bold()
-		if len(s.Errors) == 0 {
-			ui.Text(c, "当前筛选范围内无异常请求").FontSize(12).TextColor(t.Success)
-		} else {
-			limit := len(s.Errors)
-			if limit > 5 {
-				limit = 5
-			}
-			for i := 0; i < limit; i++ {
-				e := s.Errors[i]
-				ui.Row(c.Key(fmt.Sprintf("errstat-%d", i))).AlignItems(ui.Center).Children(func() {
-					ui.Text(c, e.Label).FontSize(12).TextColor(t.Danger)
-					ui.Spacer(c)
-					ui.Badge(c, fmt.Sprintf("%d 次", e.Count)).TextColor(t.Danger)
-				})
-			}
-		}
-	})
-}
-
 func (a *GatewayApp) viewProjectsCard(c *ui.Context, t *ui.Theme, s stats.Summary) {
 	ui.Column(c).Padding(12).Gap(8).Border(1, t.Border).Radius(8).Children(func() {
-		ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, "按项目统计（工作目录）").FontSize(14).Bold()
-			ui.Text(c, "点击项目行可联动筛选全页视图").FontSize(11).TextColor(t.TextMuted)
+		ui.Row(c).Wrap().GapX(10).GapY(6).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, "按项目拆解（工作目录）").FontSize(14).Bold().Shrink(0)
+			ui.Text(c, "点击项目可联动筛选全页").FontSize(11).TextColor(t.TextMuted).Shrink(0)
 			ui.Spacer(c)
-			ui.Segmented(c.Key("proj-sort"), &a.statsProjectSort, "按 Token", "按请求数", "按平均耗时")
+			ui.Segmented(c.Key("proj-sort"), &a.statsProjectSort, "按净消耗", "按请求数", "按平均耗时")
 		})
 
 		if len(s.Projects) == 0 {
 			ui.Text(c, "当前筛选条件下暂无项目数据").FontSize(12).TextColor(t.TextMuted)
 			return
 		}
+		viewTokenBarLegend(c, t, s)
 
 		maxVal := float64(0)
 		for _, p := range s.Projects {
-			v := projectSortMetric(p, stats.ProjectSort(a.statsProjectSort))
-			if v > maxVal {
+			if v := projectSortMetric(p, stats.ProjectSort(a.statsProjectSort)); v > maxVal {
 				maxVal = v
 			}
 		}
@@ -464,33 +628,40 @@ func (a *GatewayApp) viewProjectsCard(c *ui.Context, t *ui.Theme, s stats.Summar
 			if isSelected {
 				borderCol = t.Accent
 			}
+			segs := activeTokenSegments(t, proj.InputTokens, proj.CacheWriteTokens, proj.CacheReadTokens, proj.ReasoningTokens, proj.TextOutputTokens, false)
+			ratio := 0.0
+			if maxVal > 0 {
+				ratio = projectSortMetric(proj, stats.ProjectSort(a.statsProjectSort)) / maxVal
+			}
+
 			row := ui.Column(c.Key(fmt.Sprintf("proj-row-%d", i))).
 				Padding(9).Gap(5).Border(1, borderCol).Radius(6).Cursor(ui.CursorPointer)
 			if isSelected {
 				row.Background(t.Surface)
 			}
 			row.Children(func() {
-				ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-					ui.Text(c, proj.Project).FontSize(13).Bold()
+				ui.Row(c).Wrap().GapX(8).GapY(4).AlignItems(ui.Center).Children(func() {
+					ui.Text(c, proj.Project).FontSize(13).Bold().Shrink(0)
 					if proj.WorkingDir != "." {
-						ui.Text(c, proj.WorkingDir).FontSize(11).TextColor(t.TextMuted)
+						ui.Text(c, truncateMiddle(proj.WorkingDir, 36)).FontSize(11).TextColor(t.TextMuted)
 					}
 					if isSelected {
 						ui.Badge(c, "已筛选").TextColor(t.Accent)
 					}
+					if proj.TotalContextTokens > 0 {
+						ui.Badge(c, fmt.Sprintf("命中 %.1f%%", proj.CacheHitRate*100)).TextColor(t.Warning)
+					}
 					ui.Spacer(c)
-					ui.Textf(c, "%d 次 (成功率 %.0f%%) · 均耗 %.0fms · 入 %s / 出 %s / 缓 %s",
-						proj.Requests, proj.SuccessRate*100, proj.AvgDurationMs,
-						formatCompactInt(proj.InputTokens),
-						formatCompactInt(proj.OutputTokens),
-						formatCompactInt(proj.CacheReadTokens),
-					).FontSize(11).TextColor(t.TextMuted)
+					ui.Textf(c, "%d 次 · 单次均 %s · 工具 %d 次 · 均耗时 %s",
+						proj.Requests, formatCompactInt(int64(math.Round(proj.AvgContextTokens))),
+						proj.ToolCalls, formatMs(proj.AvgDurationMs)).
+						FontSize(11).TextColor(t.TextMuted).Shrink(0)
 				})
-				ratio := 0.0
-				if maxVal > 0 {
-					ratio = projectSortMetric(proj, stats.ProjectSort(a.statsProjectSort)) / maxVal
-				}
-				ui.Progress(c.Key(fmt.Sprintf("proj-bar-%d", i)), ratio).Height(6)
+				ui.Box(c.Key(fmt.Sprintf("proj-bar-%d", i))).Height(7).Draw(func(p *ui.Painter, r ui.Rect) {
+					drawSegmentedBar(p, r, ratio, segs, t.Surface, 3)
+				})
+				ui.Text(c, formatTokenDetailLine(proj.InputTokens, proj.CacheWriteTokens, proj.CacheReadTokens, proj.TextOutputTokens, proj.ReasoningTokens)).
+					FontSize(11).TextColor(t.TextMuted)
 			})
 			if row.Clicked() {
 				if isSelected {
@@ -498,6 +669,76 @@ func (a *GatewayApp) viewProjectsCard(c *ui.Context, t *ui.Theme, s stats.Summar
 				} else {
 					a.statsProjectDir = proj.WorkingDir
 				}
+			}
+		}
+	})
+}
+
+func (a *GatewayApp) viewTopRequestsCard(c *ui.Context, t *ui.Theme, s stats.Summary) {
+	ui.Column(c).Padding(12).Gap(8).Border(1, t.Border).Radius(8).Children(func() {
+		ui.Row(c).Wrap().GapX(8).GapY(6).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, "高消耗请求 Top 10").FontSize(14).Bold().Shrink(0)
+			ui.Text(c, "定位突发峰值与重上下文对话").FontSize(11).TextColor(t.TextMuted).Shrink(0)
+			ui.Spacer(c)
+			ui.Segmented(c.Key("stats-top-sort"), &a.statsTopSortIdx, "净消耗", "总上下文")
+		})
+
+		if len(s.TopRequests) == 0 {
+			ui.Text(c, "当前筛选范围内无请求明细").FontSize(12).TextColor(t.TextMuted)
+			return
+		}
+
+		for i, tr := range s.TopRequests {
+			tr := tr
+			valLabel := "净消耗 " + formatCompactInt(tr.NetTokens)
+			valCol := t.Accent
+			if a.statsTopSortIdx == int(stats.TopSortTotalContext) {
+				valLabel = "总上下文 " + formatCompactInt(tr.TotalContextTokens)
+				valCol = t.Warning
+			}
+
+			ui.Column(c.Key(fmt.Sprintf("topreq-%d", i))).Padding(8).Gap(4).Border(1, t.Border).Radius(6).Children(func() {
+				ui.Row(c).Wrap().GapX(8).GapY(4).AlignItems(ui.Center).Children(func() {
+					ui.Badge(c, fmt.Sprintf("#%d", i+1)).TextColor(t.TextMuted)
+					ui.Text(c, tr.Timestamp.Format("01-02 15:04")).FontSize(11).TextColor(t.TextMuted).Shrink(0)
+					ui.Text(c, tr.Project).FontSize(12).Bold().Shrink(0)
+					ui.Text(c, tr.Model).FontSize(12).TextColor(t.TextMuted).Shrink(0)
+					if !tr.Success {
+						ui.Badge(c, "失败").TextColor(t.Danger)
+					}
+					ui.Spacer(c)
+					ui.Text(c, valLabel).FontSize(12).Bold().TextColor(valCol).Shrink(0)
+					ui.Textf(c, "%s · %d 工具", formatMs(float64(tr.DurationMs)), tr.ToolCalls).
+						FontSize(11).TextColor(t.TextMuted).Shrink(0)
+				})
+				ui.Text(c, formatTokenDetailLine(tr.InputTokens, tr.CacheWriteTokens, tr.CacheReadTokens, tr.TextOutputTokens, tr.ReasoningTokens)).
+					FontSize(11).TextColor(t.TextMuted)
+			})
+		}
+	})
+}
+
+func (a *GatewayApp) viewCompactHealthBar(c *ui.Context, t *ui.Theme, s stats.Summary) {
+	ui.Row(c).Wrap().GapX(14).GapY(6).AlignItems(ui.Center).Padding(10).Border(1, t.Border).Radius(8).Children(func() {
+		ui.Text(c, "服务健康摘要").FontSize(12).Bold().Shrink(0)
+
+		rateCol := t.Success
+		if s.TotalRequests > 0 && s.SuccessRate < 0.95 {
+			rateCol = t.Danger
+		}
+		ui.Textf(c, "成功率 %.1f%% (%d/%d)", s.SuccessRate*100, s.SuccessRequests, s.TotalRequests).
+			FontSize(12).TextColor(rateCol).Shrink(0)
+		ui.Textf(c, "流式占比 %.1f%%", s.StreamRate*100).FontSize(12).TextColor(t.TextMuted).Shrink(0)
+		ui.Textf(c, "延迟 P50 %dms / P95 %dms", s.P50DurationMs, s.P95DurationMs).
+			FontSize(12).TextColor(t.TextMuted).Shrink(0)
+
+		if len(s.Errors) == 0 {
+			ui.Text(c, "无异常记录").FontSize(12).TextColor(t.Success).Shrink(0)
+		} else {
+			limit := min(len(s.Errors), 3)
+			for i := 0; i < limit; i++ {
+				e := s.Errors[i]
+				ui.Badge(c, fmt.Sprintf("%s ×%d", e.Label, e.Count)).TextColor(t.Danger)
 			}
 		}
 	})

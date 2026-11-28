@@ -102,10 +102,58 @@ func TestStatsViewEmptyAndPopulated(t *testing.T) {
 	if popApp.tab != 1 {
 		t.Fatalf("expected tab=1 after clicking 数据统计, got %d", popApp.tab)
 	}
-	for _, want := range []string{"Token 消耗趋势", "模型用量排行", "请求健康度与延迟", "按项目统计（工作目录）", "alpha", "beta"} {
+	for _, want := range []string{
+		"Token 全景拆解",
+		"上下文命中率",
+		"单次平均体量",
+		"输入 / 输出比",
+		"Token 趋势与缓存效率",
+		"模型 Token 拆解",
+		"按项目拆解（工作目录）",
+		"高消耗请求 Top 10",
+		"服务健康摘要",
+		"alpha",
+		"beta",
+	} {
 		if _, ok := tt.Find(want); !ok {
 			t.Fatalf("expected %q in populated stats tab", want)
 		}
+	}
+
+	// 追加一条含缓存写入与思考输出的记录，验证细粒度拆解可见
+	if err := popApp.statsStore.Record(stats.Event{
+		Timestamp:        time.Now().Add(-5 * time.Minute),
+		Model:            "xiaomi/mimo-v2.6-pro",
+		WorkingDir:       `D:\Work\beta`,
+		Stream:           true,
+		Status:           200,
+		Success:          true,
+		DurationMs:       650,
+		InputTokens:      600,
+		CacheWriteTokens: 500,
+		CacheReadTokens:  300,
+		OutputTokens:     400,
+		ReasoningTokens:  250,
+		ToolCalls:        2,
+	}); err != nil {
+		t.Fatalf("Record extended token event: %v", err)
+	}
+	tt.Frame()
+	for _, want := range []string{"缓存写入", "思考"} {
+		if _, ok := tt.Find(want); !ok {
+			t.Fatalf("expected %q after recording cacheWrite/reasoning tokens", want)
+		}
+	}
+
+	// 切换趋势视图到「缓存命中率」
+	if err := tt.Click("缓存命中率"); err != nil {
+		t.Fatalf("failed to click 缓存命中率: %v", err)
+	}
+	if popApp.statsTrendModeIdx != 1 {
+		t.Fatalf("expected statsTrendModeIdx=1, got %d", popApp.statsTrendModeIdx)
+	}
+	if _, ok := tt.Find("缓存命中率 (%)"); !ok {
+		t.Fatal("expected 缓存命中率 (%) legend after toggling trend mode")
 	}
 
 	// 切换时间范围到「近 7 天」
@@ -116,14 +164,37 @@ func TestStatsViewEmptyAndPopulated(t *testing.T) {
 		t.Fatalf("expected statsRangeIdx=%d, got %d", stats.Range7Days, popApp.statsRangeIdx)
 	}
 
-	// 向下滚动到「按项目统计」区域并点击项目 alpha 联动筛选、切换排序
-	tt.Wheel(490, 450, 0, 400)
+	// 最窄窗口宽度（740x540）下验证主要控件与段落均在边界内且单行不挤压断行
+	tt.SetSize(740, 540)
+	for _, label := range []string{"清空统计", "Token 全景拆解", "上下文命中率", "单次平均体量", "输入 / 输出比", "模型 Token 拆解", "相对最高项差额", "高消耗请求 Top 10", "总上下文"} {
+		rect, ok := tt.Find(label)
+		if !ok {
+			t.Fatalf("expected %q at narrow width 740", label)
+		}
+		if rect.X < 0 || rect.X+rect.W > 740 {
+			t.Fatalf("expected %q (%+v) within 740px width", label, rect)
+		}
+		if rect.H > 26 {
+			t.Fatalf("expected single-line %q at narrow width, got H=%v", label, rect.H)
+		}
+	}
+
+	tt.SetSize(980, 700)
+
+	// 向下滚动到项目拆解与 Top 10 区域并测试交互（按请求数、项目联动、总上下文排序）
+	tt.Wheel(490, 450, 0, 700)
 	tt.Advance(time.Second)
 	if err := tt.Click("按请求数"); err != nil {
 		t.Fatalf("failed to click 按请求数: %v", err)
 	}
 	if popApp.statsProjectSort != int(stats.SortByRequests) {
 		t.Fatalf("expected statsProjectSort=%d, got %d", stats.SortByRequests, popApp.statsProjectSort)
+	}
+	if err := tt.Click("总上下文"); err != nil {
+		t.Fatalf("failed to click 总上下文: %v", err)
+	}
+	if popApp.statsTopSortIdx != int(stats.TopSortTotalContext) {
+		t.Fatalf("expected statsTopSortIdx=%d, got %d", stats.TopSortTotalContext, popApp.statsTopSortIdx)
 	}
 	if err := tt.Click("alpha"); err != nil {
 		t.Fatalf("failed to click project alpha: %v", err)
@@ -368,5 +439,100 @@ func TestModelPickerModalEmptyRefreshAndMultiSelectAdd(t *testing.T) {
 	enabledCnt, totalCnt := catalog.AllowedCount()
 	if totalCnt != 5 || enabledCnt != 3 {
 		t.Fatalf("expected 5 total and 3 enabled (new models disabled by default), got total=%d enabled=%d", totalCnt, enabledCnt)
+	}
+}
+
+func TestOverviewDashboardCacheHeatmapAndRangeToggle(t *testing.T) {
+	app := newTestGatewayApp(t, true)
+	app.tab = 0 // 首页：概览与设置
+
+	// 追加一条 3 天前的持久化记录（仅在 7 天窗口可见，24h 窗口不可见）
+	if err := app.statsStore.Record(stats.Event{
+		Timestamp:       time.Now().AddDate(0, 0, -3),
+		Model:           "deepseek/deepseek-v4.1-flash",
+		WorkingDir:      `D:\Work\alpha`,
+		Success:         true,
+		DurationMs:      300,
+		InputTokens:     2000,
+		OutputTokens:    500,
+		CacheReadTokens: 3000,
+	}); err != nil {
+		t.Fatalf("Record 3d ago event: %v", err)
+	}
+
+	tt := ui.NewTester(app.view, 980, 700)
+	// 默认 24 小时视图：含缓存读取卡片、30 天热力图、Token 消耗折线图
+	for _, want := range []string{"缓存读取", "30 天热力图", "Token 消耗折线图", "24h 消耗: 2.00K Tokens", "命中率约 33.3%"} {
+		if _, ok := tt.Find(want); !ok {
+			t.Fatalf("expected %q on overview tab (24h)", want)
+		}
+	}
+
+	// 切换至 7 天视图：顶部卡片与折线图同步联动变化
+	if err := tt.Click("7天"); err != nil {
+		t.Fatalf("click 7天: %v", err)
+	}
+	if app.overviewRangeIdx != int(stats.Overview7Days) {
+		t.Fatalf("expected overviewRangeIdx=%d, got %d", stats.Overview7Days, app.overviewRangeIdx)
+	}
+	for _, want := range []string{"7d 消耗: 4.50K Tokens", "命中率约 51.4%", "总量 4.50K"} {
+		if _, ok := tt.Find(want); !ok {
+			t.Fatalf("expected %q on overview tab (7d)", want)
+		}
+	}
+
+	// 模拟重启：从同一 configDir 重建 stats.Store，首页仍能读取历史数据
+	reloadedStore, err := stats.NewStore(app.configDir)
+	if err != nil {
+		t.Fatalf("reload stats.Store: %v", err)
+	}
+	app2 := &GatewayApp{
+		configDir:    app.configDir,
+		store:        app.store,
+		client:       app.client,
+		catalog:      app.catalog,
+		statsStore:   reloadedStore,
+		cfg:          app.cfg,
+		quotas:       make(map[string]cc.QuotaInfo),
+		quotaLoading: make(map[string]bool),
+		tab:          0,
+		portInput:    "11459",
+		hostInput:    "127.0.0.1",
+	}
+	app2.srv = proxy.NewServer(app.store, app.client, app.catalog, app.cfg, nil)
+	tt2 := ui.NewTester(app2.view, 980, 700)
+	if _, ok := tt2.Find("总量 4.50K"); !ok {
+		t.Fatal("expected persisted 30-day heatmap total preserved after restart")
+	}
+
+	// 验证左右卡片顶部/底部对齐等高（接入端点与网关参数同行拉伸）
+	paramsTitle, ok1 := tt.Find("网关参数")
+	endpointTitle, ok2 := tt.Find("接入端点（API Key 填入任意文本）")
+	if !ok1 || !ok2 {
+		t.Fatal("expected both 网关参数 and 接入端点 titles")
+	}
+	if paramsTitle.Y != endpointTitle.Y {
+		t.Fatalf("expected aligned top Y for 网关参数 (%v) and 接入端点 (%v)", paramsTitle.Y, endpointTitle.Y)
+	}
+
+	// 缩窄至窗口最小宽度（740x540）："保存并应用"按钮应自动换行且不溢出进入右侧"接入端点"卡片
+	tt.SetSize(740, 540)
+	narrowParams, ok1 := tt.Find("网关参数")
+	narrowEndpoint, ok2 := tt.Find("接入端点（API Key 填入任意文本）")
+	saveBtn, ok3 := tt.Find("保存并应用")
+	addrLabel, ok4 := tt.Find("地址")
+	autoStartLabel, ok5 := tt.Find("启动时自动开启代理")
+	if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 {
+		t.Fatal("expected gateway param controls in narrow window")
+	}
+	if narrowParams.Y != narrowEndpoint.Y {
+		t.Fatalf("expected aligned top Y at narrow width: params=%v endpoint=%v", narrowParams.Y, narrowEndpoint.Y)
+	}
+	// narrowEndpoint.X = 右侧卡片左边界 + 12px padding，故左侧卡片右内边界至多到 narrowEndpoint.X - 22
+	if saveBtn.X < narrowParams.X || saveBtn.X+saveBtn.W > narrowEndpoint.X-20 {
+		t.Fatalf("expected 保存并应用 (%+v) strictly inside 网关参数 card left of 接入端点 (%+v)", saveBtn, narrowEndpoint)
+	}
+	if addrLabel.H > 22 || autoStartLabel.H > 22 {
+		t.Fatalf("expected single-line labels at narrow width, got addrH=%v autoStartH=%v", addrLabel.H, autoStartLabel.H)
 	}
 }
