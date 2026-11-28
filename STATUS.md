@@ -22,8 +22,9 @@
   11. 新增 `internal/stats`（JSONL 持久化 `usage_events.jsonl` 与多维度聚合）与「数据统计」标签页（Token 趋势柱状图、模型排行、健康度环形图与按项目工作目录统计，不区分账号）。
   12. 将 `HardcodedCoreModels()` 调整为仅内置三款核心模型（`DeepSeek V4.1 Flash 1017` -> `deepseek/deepseek-v4.1-flash`、`MiMo V2.6 Flash` -> `xiaomi/mimo-v2.6-flash`、`Muse Spark 1.3 Contributor` -> `meta/muse-spark-1.3-contributor`），彻底移除模型别名与旧版全量预置列表；新增独立官网 Go 模型缓存（`models_cache.json`）与「添加放行模型」多选浮窗（空缓存显示「暂无模型」、支持浮窗内更新缓存、搜索与合并「全选未添加 / 取消全选」切换，新加入模型默认不放行），启动加载旧配置时自动清理旧 `remote-go` 残留并置顶核心三款；「模型配置」移除「全部放行」「仅放行核心三款」、来源标签与单行删除按钮，条目仅展示名称、ID 及「复制 ID」按钮，左侧提供多选框配合筛选行合并「全选 / 取消全选」、智能「批量放行 / 批量禁用」与「批量删除」（操作后清空勾选），右侧仅保留无边框的「已放行 / 未放行 + 开关」。
   13. 首页「概览与设置」接入持久化 `stats.Store`：顶部提供 `24小时 / 7天` 联动切换与 4 张核心卡片（请求次数、输入/输出 Tokens、**缓存读取与命中率** `cached/(input+cached)`、已放行模型），中部左右并排展示固定 **30 天日历热力图**与 **Token 消耗折线面积图**（均支持悬停提示且不按账号区分），下方并排展示等高对齐的「网关参数」（窄窗口自动换行不溢出）与「接入端点」。
-  14. 扩展代理层（`translate.go`/`server.go`）与统计存储（`stats/store.go`）采集 `cache_write_tokens`（缓存写入）与 `reasoning_tokens`（思考输出），并重构「数据统计」页为 Token 深度拆解视图：包含 Token 全景 5 段结构条与 3 个效率指标（上下文命中率、单次平均体量、输入/输出比）、趋势图「用量构成 / 缓存命中率」切换、模型与项目宽敞拆解卡、高消耗请求 Top 10（支持「净消耗 / 总上下文」双排序切换）以及底部单行紧凑「服务健康摘要」，全页在 `740px` 最窄宽度下自适应换行不错位。
+  14. 扩展代理层（`translate.go`/`server.go`）与统计存储（`stats/store.go`）采集 `reasoning_tokens`（思考输出），并重构「数据统计」页为 Token 深度拆解视图：包含 Token 全景 4 段结构条与 3 个效率指标（上下文命中率、单次平均体量、输入/输出比）、趋势图「用量构成 / 缓存命中率」切换、模型与项目宽敞拆解卡、高消耗请求 Top 10（支持「净消耗 / 总上下文」双排序切换）以及底部单行紧凑「服务健康摘要」，全页在 `740px` 最窄宽度下自适应换行不错位。
   15. 将 `visualize`（`14443f1`）通过快进合并正式合入 `main`，并将 `visualize` 分支推送至远端 `origin/visualize`，同时清理 `ai_data_visualization` 临时工作树。
+  16. 统一按 OpenAI Chat Completions 语义校准统计口径：`input_tokens` 视为已包含 `cache_read_tokens` 的总输入，统计聚合层统一拆出未命中新输入（`max(input - cache_read, 0)`）并按 `cache_read / total_input` 计算命中率（修复先前重复计入分母导致命中率被腰斩且上限卡死 50% 的问题），同时移除 Anthropic 风格的 `cache_write_tokens` 解析与展示；「模型 Token 拆解」卡片统一按全景总吞吐排序、计算占比并绘制 4 段全色进度条，同时在右上角保留净消耗参考，并在每个模型的明细行「输出」后补充显示「缓存命中率」。
 - **涉及的文件**：
   - `main.go`
   - `build.ps1`、`build/{portable,setup}/.gitkeep`
@@ -45,5 +46,5 @@
 
 ## 四、下次最该做的事
 
-1. 启动新构建的 `build\portable\cmdc-proxy.exe`（或 `build\setup\cmdc-proxy.exe`），在桌面窗口手检首页（缓存读取、30 天热力图、24h/7d 折线图及悬停提示）、「数据统计」与「模型配置」的视觉布局。
-2. 审阅并提交本次 `STATUS.md` 更新后，将本地 `main` 推送至 `origin/main`；如有需要，可顺手执行 `git branch -d ai_data_visualization` 清理残留的本地工作树分支名。
+1. 退出旧版 `cmdc-proxy.exe`（若正在运行）后启动最新编译的 `build\portable\cmdc-proxy.exe`（或 `build\setup\cmdc-proxy.exe`），确认首页与「数据统计」页缓存命中率与 MiniMax Code 口径一致（约 84%+）。
+2. 审阅并提交本次缓存口径修复与 `STATUS.md` 更新，并视需要推送到 `origin/main`。
