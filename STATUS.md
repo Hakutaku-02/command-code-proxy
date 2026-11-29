@@ -34,6 +34,8 @@
       - `internal/accounts/store.go` 修复 `Upsert` 更新已有账号时 `CreatedAt == 0` 死分支并保留原创建时间；`Remove` 改为先删除加密文件（仅忽略 `os.ErrNotExist`）再改内存和写 `index.json`，避免占用删除失败导致重启后孤儿文件复活账号。
       - `internal/proxy/server.go` 修复非流式在部分正文后出现上游错误仍回 `200` 与日志 `502` 冲突的问题；`internal/cc/client.go` 为 `CLIVersion` 读写补齐 `sync.RWMutex` 并发保护（`SetCLIVersion` / `cliVersion`）。
   20. 应用启动 `ready()` 时从仅刷新当前账号改为调用 `refreshAllQuotas()` 后台全量并发拉取全部账号配额，避免打开「账号与配额」页时未选中账户始终显示待刷新占位；并统一重构三列配额卡片排版（顶行统一「名称 + 剩余百分比」，底行统一「左美元余量 + 右重置倒计时」），同时在 `cc.QuotaInfo` 补充 `MonthlyResetAt`（解析 `/alpha/billing/subscriptions` 的 `currentPeriodEnd`）与 `FiveHourResetAt` 解析及无计时窗口的清晰状态提示。
+  21. 实现 5 分钟周期的配额自动同步与事件协同刷新（`internal/proxy/server.go`、`internal/app/gui.go`）：新增 `proxy.Server.SetOnChatComplete` 回调，在常规对话受 5 分钟节流保护的前提下，遇到 `402/429` 超限报错无视冷却立即全量强制刷新；后台 1 分钟轻量检查配合 5 分钟周期全刷（窗口 `ResetAt` 到期补刷、切至「账号与配额」页或恢复窗口过期补刷，并在停留账号页时每分钟刷新倒计时）；账号卡片第 2 行右侧展示淡灰 `更新于 HH:MM:SS`，后台静默刷新期间保留旧进度条不隐藏并仅在异常时保留旧值提示 `刷新失败`；按批写入一条 `account.quota_sync` 汇总日志（自动刷新仅在配额变化或失败时落盘防刷屏，手动刷新与超限强制每次必记）。
+  22. 将默认配置 `config.Default().AutoStartProxy` 由 `true` 调整为 `false`（保留「概览与设置」中的「启动时自动开启代理」开关，默认打开应用时代理保持停止，需用户手动点击「启动代理」后再监听）。
 - **涉及的文件**：
   - `main.go`
   - `build.ps1`、`build/{portable,setup}/.gitkeep`
@@ -57,4 +59,4 @@
 
 ## 四、下次最该做的事
 
-1. 审阅本次第一批审计修复改动并决定是否创建 Git Commit，以及是否需要排期处理剩余理论/可选项（如 OAuth `/callback/complete` 的 `state` 校验、`gui.go` 托盘读取状态加锁）。
+1. 关闭正在运行的 `cmdc-proxy.exe`（若有）后运行 `.\build.ps1` 重新编译双版本产物，实机验证界面 5 分钟同步、静默刷新、更新时间展示与代理默认关闭启动，再按需排期处理剩余理论/可选项（如 OAuth `/callback/complete` 的 `state` 校验、`gui.go` 托盘读取状态加锁）。
