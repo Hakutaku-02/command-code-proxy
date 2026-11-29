@@ -163,10 +163,12 @@ type QuotaInfo struct {
 	SubStatus        string    `json:"sub_status"`
 	MonthlyCredits   float64   `json:"monthly_credits"`
 	MonthlyCap       float64   `json:"monthly_cap"`
+	MonthlyResetAt   int64     `json:"monthly_reset_at"`
 	MonthlyRatio     float64   `json:"monthly_ratio"`
 	HasMonthly       bool      `json:"has_monthly"`
 	FiveHourUsed     float64   `json:"five_hour_used"`
 	FiveHourCap      float64   `json:"five_hour_cap"`
+	FiveHourResetAt  int64     `json:"five_hour_reset_at"`
 	FiveHourExceeded bool      `json:"five_hour_exceeded"`
 	FiveHourRatio    float64   `json:"five_hour_ratio"`
 	HasFiveHour      bool      `json:"has_five_hour"`
@@ -304,6 +306,7 @@ func (c *Client) FetchQuota(ctx context.Context, apiKey string) QuotaInfo {
 		if st := pickString(sub.data, "status", "subscription.status", "data.status"); st != "" {
 			info.SubStatus = st
 		}
+		info.MonthlyResetAt = pickSubPeriodEndMs(sub.data)
 	}
 
 	var explicitTotal *float64
@@ -321,6 +324,12 @@ func (c *Client) FetchQuota(ctx context.Context, apiKey string) QuotaInfo {
 	}
 
 	if cred.data != nil {
+		if info.MonthlyResetAt == 0 {
+			info.MonthlyResetAt = pickTimestampMs(cred.data,
+				"credits.resetAt", "credits.reset_at", "credits.currentPeriodEnd", "credits.current_period_end",
+				"currentPeriodEnd", "current_period_end", "resetAt", "reset_at",
+			)
+		}
 		if mc := pickFloat(cred.data,
 			"credits.monthlyCredits", "credits.remainingCredits",
 			"monthlyCredits", "monthly_credits",
@@ -359,6 +368,7 @@ func (c *Client) FetchQuota(ctx context.Context, apiKey string) QuotaInfo {
 				if capVal != nil {
 					info.FiveHourCap = *capVal
 				}
+				info.FiveHourResetAt = pickTimestampMs(fh, "resetAt", "reset_at", "resetsAt", "resets_at")
 				if ex, ok := pickBool(fh, "exceeded"); ok {
 					info.FiveHourExceeded = ex
 				} else if info.FiveHourCap > 0 && info.FiveHourUsed >= info.FiveHourCap {
@@ -379,7 +389,7 @@ func (c *Client) FetchQuota(ctx context.Context, apiKey string) QuotaInfo {
 				if capVal != nil {
 					info.WeeklyCap = *capVal
 				}
-				info.WeeklyResetAt = pickTimestampMs(wk, "resetAt", "reset_at")
+				info.WeeklyResetAt = pickTimestampMs(wk, "resetAt", "reset_at", "resetsAt", "resets_at")
 				if ex, ok := pickBool(wk, "exceeded"); ok {
 					info.WeeklyExceeded = ex
 				} else if info.WeeklyCap > 0 && info.WeeklyUsed >= info.WeeklyCap {
@@ -534,6 +544,22 @@ func pickSubPlanID(sub map[string]any) string {
 		}
 	}
 	return pickString(sub, "plan", "tier", "product", "subscription.plan", "subscription.tier", "data.plan")
+}
+
+func pickSubPeriodEndMs(sub map[string]any) int64 {
+	if ts := pickTimestampMs(sub,
+		"data.currentPeriodEnd", "data.current_period_end", "data.resetAt", "data.reset_at",
+		"currentPeriodEnd", "current_period_end", "resetAt", "reset_at",
+		"subscription.currentPeriodEnd", "subscription.current_period_end",
+	); ts > 0 {
+		return ts
+	}
+	if arr, ok := sub["data"].([]any); ok && len(arr) > 0 {
+		if first, ok := arr[0].(map[string]any); ok {
+			return pickTimestampMs(first, "currentPeriodEnd", "current_period_end", "resetAt", "reset_at")
+		}
+	}
+	return 0
 }
 
 func pickTimestampMs(m map[string]any, keys ...string) int64 {

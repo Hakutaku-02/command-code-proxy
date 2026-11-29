@@ -150,6 +150,7 @@ func TestFetchQuotaAndGenerateHeaders(t *testing.T) {
 					"fiveHour": map[string]any{
 						"used":     0.035,
 						"cap":      3.0,
+						"resetAt":  1796200000000,
 						"exceeded": false,
 					},
 					"weekly": map[string]any{
@@ -163,8 +164,9 @@ func TestFetchQuotaAndGenerateHeaders(t *testing.T) {
 		case "/alpha/billing/subscriptions":
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"data": map[string]any{
-					"planId": "individual-go-v1",
-					"status": "active",
+					"planId":           "individual-go-v1",
+					"status":           "active",
+					"currentPeriodEnd": "2026-12-15T00:00:00Z",
 				},
 			})
 		default:
@@ -208,7 +210,8 @@ func TestFetchQuotaAndGenerateHeaders(t *testing.T) {
 	if q.Error != "" || q.PlanID != "individual-go-v1" || q.Plan != "Go-v1 订阅" || q.MonthlyCap != 10 {
 		t.Fatalf("unexpected plan/cap in quota result: %+v", q)
 	}
-	if !q.HasMonthly || !q.HasFiveHour || !q.HasWeekly || q.WeeklyResetAt != 1796270801527 {
+	wantMonthlyReset := time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC).UnixMilli()
+	if !q.HasMonthly || !q.HasFiveHour || !q.HasWeekly || q.MonthlyResetAt != wantMonthlyReset || q.FiveHourResetAt != 1796200000000 || q.WeeklyResetAt != 1796270801527 {
 		t.Fatalf("missing nested quota windows: %+v", q)
 	}
 	if q.MonthlyRatio < 0.06 || q.MonthlyRatio > 0.07 || q.FiveHourRatio < 0.98 || q.WeeklyRatio < 0.94 {
