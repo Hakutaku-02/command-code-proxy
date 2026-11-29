@@ -78,3 +78,17 @@ func TestResolveLogDir(t *testing.T) {
 		}
 	})
 }
+
+func TestDefaultConfigAutoStartProxyDisabled(t *testing.T) {
+	def := Default()
+	if def.AutoStartProxy {
+		t.Fatalf("expected Default().AutoStartProxy to be false, got true")
+	}
+	loaded, err := Load(t.TempDir())
+	if err != nil {
+		t.Fatalf("Load on empty dir failed: %v", err)
+	}
+	if loaded.AutoStartProxy {
+		t.Fatalf("expected Load() default AutoStartProxy to be false, got true")
+	}
+}

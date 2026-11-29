@@ -35,7 +35,7 @@ func Default() Config {
 	return Config{
 		ListenHost:         DefaultListenHost,
 		Port:               DefaultPort,
-		AutoStartProxy:     true,
+		AutoStartProxy:     false,
 		CloseToTray:        true,
 		CommandCodeVersion: DefaultCCVersion,
 	}
