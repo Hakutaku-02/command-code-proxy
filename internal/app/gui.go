@@ -10,10 +10,13 @@ import (
 	"image/draw"
 	"image/png"
 	"log"
+	"math"
+	"net/http"
 	"os"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -39,6 +42,11 @@ const (
 	// 从而让滚动条右移至外侧留白区，不与卡片右边框重合且上下边界依然与标题按钮对齐。
 	windowEdgePadding = 18
 	scrollTrackGutter = 14
+
+	// 配额自动同步周期与窗口重置容错时间，兼顾数据时效与上游接口频率控制。
+	defaultQuotaSyncInterval = 5 * time.Minute
+	quotaCountdownTick       = 1 * time.Minute
+	quotaResetGraceMs        = int64(2000)
 )
 
 // GatewayApp 持有桌面窗口、托盘、配置、模型目录、账号与代理服务运行时状态。
@@ -61,6 +69,11 @@ type GatewayApp struct {
 	cfg                  config.Config
 	quotas               map[string]cc.QuotaInfo
 	quotaLoading         map[string]bool
+	quotaSyncErr         map[string]string
+	lastQuotaSyncAt      time.Time
+	quotaSyncInterval    time.Duration
+	nowFn                func() time.Time
+	quotaLoopCancel      context.CancelFunc
 	modelCacheRefreshing bool
 	pickerCache          models.CatalogCache
 	pickerErr            string
@@ -71,8 +84,9 @@ type GatewayApp struct {
 	noticeTab            int
 	proxyErr             string
 
-	// 以下 UI 输入控件状态仅在主线程 view() 内读写。
+	// 以下 UI 输入控件状态仅在主线程 view() 内读写（activeTabAtomic 供后台定时器只读判断当前页）。
 	tab               int
+	activeTabAtomic   atomic.Int32
 	portInput         string
 	hostInput         string
 	modelFilter       string
@@ -172,15 +186,19 @@ func Run() error {
 		catalog:      catalog,
 		statsStore:   statsStore,
 		logStore:     logStore,
-		cfg:          cfg,
-		quotas:       make(map[string]cc.QuotaInfo),
-		quotaLoading: make(map[string]bool),
-		portInput:    strconv.Itoa(cfg.Port),
-		hostInput:    cfg.ListenHost,
+		cfg:               cfg,
+		quotas:            make(map[string]cc.QuotaInfo),
+		quotaLoading:      make(map[string]bool),
+		quotaSyncErr:      make(map[string]string),
+		quotaSyncInterval: defaultQuotaSyncInterval,
+		nowFn:             time.Now,
+		portInput:         strconv.Itoa(cfg.Port),
+		hostInput:         cfg.ListenHost,
 	}
 	app.srv = proxy.NewServer(store, client, catalog, cfg, app.onServiceUpdate)
 	app.srv.SetStatsStore(statsStore)
 	app.srv.SetLogStore(logStore)
+	app.srv.SetOnChatComplete(app.onProxyChatComplete)
 	if statsStore != nil {
 		statsStore.SetOnChange(app.onStatsUpdate)
 	}
@@ -195,6 +213,7 @@ func Run() error {
 	mygo.App.SetName("CMDC Proxy")
 	mygo.App.OnBeforeQuit(func(*mygo.QuitEvent) {
 		app.quitting = true
+		app.stopQuotaSyncLoop()
 		app.cancelOAuth()
 		stopCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
@@ -272,8 +291,9 @@ func (a *GatewayApp) ready() {
 	if autoStart {
 		a.startProxy()
 	}
-	// 启动后后台异步拉取全部账号配额，打开「账号与配额」页即可直接横向对比余量。
-	a.refreshAllQuotas()
+	// 启动后后台异步拉取全部账号配额，并开启 5 分钟周期的自动同步循环。
+	a.maybeRefreshAllQuotas("启动", true)
+	a.startQuotaSyncLoop()
 	a.syncTrayLabel()
 }
 
@@ -333,6 +353,7 @@ func (a *GatewayApp) showWindow() {
 		a.win.Show()
 		a.win.Invalidate()
 	}
+	a.maybeRefreshAllQuotas("打开窗口", false)
 }
 
 func (a *GatewayApp) baseURL() string {
@@ -561,6 +582,89 @@ func (a *GatewayApp) cancelOAuth() {
 	}
 }
 
+func (a *GatewayApp) currentTime() time.Time {
+	if a.nowFn != nil {
+		return a.nowFn()
+	}
+	return time.Now()
+}
+
+func (a *GatewayApp) quotaTTL() time.Duration {
+	if a.quotaSyncInterval > 0 {
+		return a.quotaSyncInterval
+	}
+	return defaultQuotaSyncInterval
+}
+
+func (a *GatewayApp) startQuotaSyncLoop() {
+	ctx, cancel := context.WithCancel(context.Background())
+	a.mu.Lock()
+	if a.quotaLoopCancel != nil {
+		a.quotaLoopCancel()
+	}
+	a.quotaLoopCancel = cancel
+	a.mu.Unlock()
+
+	go func() {
+		ticker := time.NewTicker(quotaCountdownTick)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if a.quitting {
+					return
+				}
+				a.maybeRefreshAllQuotas("5分钟周期", false)
+				// 停留在「账号与配额」页时每分钟重绘一次，让重置倒计时平滑走字。
+				if a.win != nil && a.activeTabAtomic.Load() == tabAccounts {
+					a.win.Invalidate()
+				}
+			}
+		}
+	}()
+}
+
+func (a *GatewayApp) stopQuotaSyncLoop() {
+	a.mu.Lock()
+	cancel := a.quotaLoopCancel
+	a.quotaLoopCancel = nil
+	a.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (a *GatewayApp) onProxyChatComplete(status int) {
+	if status == http.StatusPaymentRequired || status == http.StatusTooManyRequests {
+		a.maybeRefreshAllQuotas("超限强制", true)
+		return
+	}
+	a.maybeRefreshAllQuotas("对话完成", false)
+}
+
+func (a *GatewayApp) accountNeedsRefreshLocked(userID string, now time.Time, ttl time.Duration) bool {
+	if a.quotaLoading[userID] {
+		return false
+	}
+	q, ok := a.quotas[userID]
+	if !ok || q.UpdatedAt.IsZero() || q.Error != "" {
+		return true
+	}
+	if now.Sub(q.UpdatedAt) >= ttl {
+		return true
+	}
+	nowMs := now.UnixMilli()
+	updMs := q.UpdatedAt.UnixMilli()
+	for _, rst := range []int64{q.MonthlyResetAt, q.FiveHourResetAt, q.WeeklyResetAt} {
+		if rst > 0 && nowMs >= rst+quotaResetGraceMs && updMs < rst+quotaResetGraceMs {
+			return true
+		}
+	}
+	return false
+}
+
 func (a *GatewayApp) refreshQuotaAsync(acc accounts.Account) {
 	a.mu.Lock()
 	if a.quotaLoading[acc.UserID] {
@@ -572,44 +676,221 @@ func (a *GatewayApp) refreshQuotaAsync(acc accounts.Account) {
 	if a.win != nil {
 		a.win.Invalidate()
 	}
+	a.runQuotaBatch([]accounts.Account{acc}, "自动同步", false)
+}
 
-	go func() {
-		info := a.client.FetchQuota(context.Background(), acc.APIKey)
-		if info.Error == "" && ((acc.Email == "" && info.Email != "") || (acc.UserName == "" && info.UserName != "")) {
-			updated := acc
-			if updated.Email == "" {
-				updated.Email = info.Email
-			}
-			if updated.UserName == "" {
-				updated.UserName = info.UserName
-			}
-			_ = a.store.Upsert(updated, false)
-		}
-		a.mu.Lock()
-		delete(a.quotaLoading, acc.UserID)
-		a.quotas[acc.UserID] = info
+func (a *GatewayApp) refreshSingleQuotaManual(acc accounts.Account) {
+	a.mu.Lock()
+	if a.quotaLoading[acc.UserID] {
 		a.mu.Unlock()
-		if info.Error != "" {
-			label := acc.UserName
-			if label == "" {
-				label = acc.Email
+		return
+	}
+	a.quotaLoading[acc.UserID] = true
+	a.mu.Unlock()
+	if a.win != nil {
+		a.win.Invalidate()
+	}
+	a.runQuotaBatch([]accounts.Account{acc}, "手动刷新", true)
+}
+
+func (a *GatewayApp) refreshAllQuotas() {
+	a.maybeRefreshAllQuotas("启动", true)
+}
+
+func (a *GatewayApp) refreshAllQuotasManual() {
+	a.maybeRefreshAllQuotas("手动全刷", true)
+}
+
+func (a *GatewayApp) maybeRefreshAllQuotas(reason string, force bool) {
+	_, list := a.store.Snapshot()
+	if len(list) == 0 {
+		return
+	}
+	now := a.currentTime()
+	ttl := a.quotaTTL()
+
+	a.mu.Lock()
+	shouldRun := force || a.lastQuotaSyncAt.IsZero() || now.Sub(a.lastQuotaSyncAt) >= ttl
+	if !shouldRun {
+		for _, acc := range list {
+			if a.accountNeedsRefreshLocked(acc.UserID, now, ttl) {
+				shouldRun = true
+				break
 			}
-			if label == "" {
-				label = acc.UserID
-			}
-			a.logAction(logging.LevelWarn, "account.quota_fetch", "查询账号配额失败", label, nil, info.Error)
 		}
-		if a.win != nil {
-			a.win.Invalidate()
+	}
+	if !shouldRun {
+		a.mu.Unlock()
+		return
+	}
+	targets := make([]accounts.Account, 0, len(list))
+	for _, acc := range list {
+		if !a.quotaLoading[acc.UserID] {
+			a.quotaLoading[acc.UserID] = true
+			targets = append(targets, acc)
+		}
+	}
+	if len(targets) == 0 {
+		a.mu.Unlock()
+		return
+	}
+	a.lastQuotaSyncAt = now
+	a.mu.Unlock()
+
+	if a.win != nil {
+		a.win.Invalidate()
+	}
+	isManual := reason == "手动全刷" || reason == "手动刷新"
+	a.runQuotaBatch(targets, reason, isManual)
+}
+
+func (a *GatewayApp) runQuotaBatch(targets []accounts.Account, reason string, isManual bool) {
+	go func() {
+		var (
+			wg           sync.WaitGroup
+			resMu        sync.Mutex
+			changedCount int
+			failCount    int
+		)
+		for _, acc := range targets {
+			acc := acc
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				info := a.client.FetchQuota(context.Background(), acc.APIKey)
+				changed, failed := a.applyQuotaResult(acc, info, reason)
+				resMu.Lock()
+				if changed {
+					changedCount++
+				}
+				if failed {
+					failCount++
+				}
+				resMu.Unlock()
+			}()
+		}
+		wg.Wait()
+
+		if isManual || reason == "超限强制" || changedCount > 0 || failCount > 0 {
+			a.logQuotaBatchSummary(len(targets), changedCount, failCount, reason, isManual)
 		}
 	}()
 }
 
-func (a *GatewayApp) refreshAllQuotas() {
-	_, list := a.store.Snapshot()
-	for _, acc := range list {
-		a.refreshQuotaAsync(acc)
+func (a *GatewayApp) applyQuotaResult(acc accounts.Account, info cc.QuotaInfo, reason string) (changed bool, failed bool) {
+	if info.Error == "" && ((acc.Email == "" && info.Email != "") || (acc.UserName == "" && info.UserName != "")) {
+		updated := acc
+		if updated.Email == "" {
+			updated.Email = info.Email
+		}
+		if updated.UserName == "" {
+			updated.UserName = info.UserName
+		}
+		_ = a.store.Upsert(updated, false)
 	}
+
+	now := a.currentTime()
+	a.mu.Lock()
+	delete(a.quotaLoading, acc.UserID)
+	if a.quotaSyncErr == nil {
+		a.quotaSyncErr = make(map[string]string)
+	}
+	prev, hasPrev := a.quotas[acc.UserID]
+	if info.Error != "" {
+		failed = true
+		// 若已有有效的历史配额，保留旧进度条不清空，仅标记本次刷新失败提示。
+		if hasPrev && prev.Error == "" {
+			a.quotaSyncErr[acc.UserID] = info.Error
+			changed = true
+		} else {
+			a.quotas[acc.UserID] = info
+			delete(a.quotaSyncErr, acc.UserID)
+			changed = quotaMeaningfullyChanged(prev, hasPrev, info)
+		}
+	} else {
+		info.UpdatedAt = now
+		changed = quotaMeaningfullyChanged(prev, hasPrev, info)
+		a.quotas[acc.UserID] = info
+		delete(a.quotaSyncErr, acc.UserID)
+	}
+	a.mu.Unlock()
+
+	if info.Error != "" {
+		label := acc.UserName
+		if label == "" {
+			label = acc.Email
+		}
+		if label == "" {
+			label = acc.UserID
+		}
+		a.logAction(logging.LevelWarn, "account.quota_fetch", "查询账号配额失败", label, map[string]string{"reason": reason}, info.Error)
+	}
+	if a.win != nil {
+		a.win.Invalidate()
+	}
+	return changed, failed
+}
+
+func (a *GatewayApp) logQuotaBatchSummary(total, changedCount, failCount int, reason string, isManual bool) {
+	if a.logStore == nil {
+		return
+	}
+	lv := logging.LevelInfo
+	if failCount > 0 {
+		lv = logging.LevelWarn
+	}
+	msg := fmt.Sprintf("已同步 %d 个账号配额（来源: %s，变化 %d，失败 %d）", total, reason, changedCount, failCount)
+	fields := map[string]string{
+		"reason":  reason,
+		"total":   strconv.Itoa(total),
+		"changed": strconv.Itoa(changedCount),
+		"failed":  strconv.Itoa(failCount),
+	}
+	if isManual {
+		a.logAction(lv, "account.quota_sync", msg, "", fields, "")
+		return
+	}
+	_ = a.logStore.Record(logging.Entry{
+		Kind:    logging.KindSystem,
+		Level:   lv,
+		Action:  "account.quota_sync",
+		Message: msg,
+		Fields:  fields,
+	})
+}
+
+func quotaFloatEqual(a, b float64) bool {
+	return math.Abs(a-b) <= 1e-6
+}
+
+func quotaMeaningfullyChanged(prev cc.QuotaInfo, hasPrev bool, next cc.QuotaInfo) bool {
+	if !hasPrev {
+		return true
+	}
+	if prev.Error != next.Error {
+		return true
+	}
+	if next.Error != "" {
+		return false
+	}
+	return prev.Plan != next.Plan ||
+		prev.SubStatus != next.SubStatus ||
+		prev.HasMonthly != next.HasMonthly ||
+		!quotaFloatEqual(prev.MonthlyCredits, next.MonthlyCredits) ||
+		!quotaFloatEqual(prev.MonthlyCap, next.MonthlyCap) ||
+		!quotaFloatEqual(prev.Ratio, next.Ratio) ||
+		prev.HasFiveHour != next.HasFiveHour ||
+		!quotaFloatEqual(prev.FiveHourUsed, next.FiveHourUsed) ||
+		!quotaFloatEqual(prev.FiveHourCap, next.FiveHourCap) ||
+		prev.FiveHourExceeded != next.FiveHourExceeded ||
+		prev.FiveHourResetAt != next.FiveHourResetAt ||
+		prev.HasWeekly != next.HasWeekly ||
+		!quotaFloatEqual(prev.WeeklyUsed, next.WeeklyUsed) ||
+		!quotaFloatEqual(prev.WeeklyCap, next.WeeklyCap) ||
+		prev.WeeklyExceeded != next.WeeklyExceeded ||
+		prev.WeeklyResetAt != next.WeeklyResetAt ||
+		prev.MonthlyResetAt != next.MonthlyResetAt ||
+		prev.LimitSummary != next.LimitSummary
 }
 
 func (a *GatewayApp) view(c *ui.Context) {
@@ -631,8 +912,12 @@ func (a *GatewayApp) view(c *ui.Context) {
 
 			prevTab := a.tab
 			ui.Tabs(c, &a.tab, "概览与设置", "数据统计", "模型配置", "账号与配额", "运行日志")
+			a.activeTabAtomic.Store(int32(a.tab))
 			if a.tab != prevTab {
 				a.clearNotice()
+				if a.tab == tabAccounts {
+					a.maybeRefreshAllQuotas("切页检查", false)
+				}
 			}
 			ui.Divider(c)
 
@@ -1109,6 +1394,10 @@ func (a *GatewayApp) viewAccountsTab(c *ui.Context, t *ui.Theme, activeID string
 	for k, v := range a.quotaLoading {
 		loading[k] = v
 	}
+	syncErrors := make(map[string]string, len(a.quotaSyncErr))
+	for k, v := range a.quotaSyncErr {
+		syncErrors[k] = v
+	}
 	a.mu.RUnlock()
 
 	ui.Column(c).Grow(1).Gap(10).Children(func() {
@@ -1128,7 +1417,7 @@ func (a *GatewayApp) viewAccountsTab(c *ui.Context, t *ui.Theme, activeID string
 				}
 				ui.Spacer(c)
 				if ui.Button(c, "刷新全部配额").Disabled(len(list) == 0).Clicked() {
-					a.refreshAllQuotas()
+					a.refreshAllQuotasManual()
 				}
 			})
 
@@ -1154,7 +1443,7 @@ func (a *GatewayApp) viewAccountsTab(c *ui.Context, t *ui.Theme, activeID string
 							a.showManualAccount = false
 							a.setTabNotice(tabAccounts, "已添加并切换至新账号", false)
 							a.logAction(logging.LevelInfo, "account.import", "手动导入并启用账号", targetName, nil, "")
-							a.refreshAllQuotas()
+							a.maybeRefreshAllQuotas("手动导入", true)
 						}
 					}
 				})
@@ -1209,7 +1498,7 @@ func (a *GatewayApp) viewAccountsTab(c *ui.Context, t *ui.Theme, activeID string
 								}
 							}
 							if ui.Button(c.Key("q-"+acc.UserID), "刷新配额").Height(24).Padding(0, 10).FontSize(12).Disabled(loading[acc.UserID]).Clicked() {
-								a.refreshQuotaAsync(acc)
+								a.refreshSingleQuotaManual(acc)
 							}
 							if ui.Button(c.Key("del-"+acc.UserID), "删除").Height(24).Padding(0, 10).FontSize(12).Clicked() {
 								if err := a.store.Remove(acc.UserID); err != nil {
@@ -1223,30 +1512,43 @@ func (a *GatewayApp) viewAccountsTab(c *ui.Context, t *ui.Theme, activeID string
 							}
 						})
 
-						// 头部第二行：统一 12px 量级的邮箱与状态徽章，避免与大标题混排时基线错位
+						// 头部第二行：左侧统一 12px 量级的邮箱与状态徽章，右侧展示更新时间与静默刷新/失败提示
 						q, hasQuota := quotas[acc.UserID]
+						isLoading := loading[acc.UserID]
+						syncErr := syncErrors[acc.UserID]
 						hasEmail := acc.Email != "" && acc.Email != title
 						hasPlan := hasQuota && q.Error == "" && q.Plan != ""
-						if hasEmail || hasPlan || isActive {
-							ui.Row(c).Wrap().GapX(6).GapY(4).AlignItems(ui.Center).Children(func() {
-								if hasEmail {
-									ui.Text(c, acc.Email).FontSize(12).TextColor(t.TextMuted)
+						hasTime := hasQuota && q.Error == "" && !q.UpdatedAt.IsZero()
+						statusText, statusCol := formatAccountSyncStatus(t, isLoading, hasQuota, hasTime, q.UpdatedAt, syncErr)
+						if hasEmail || hasPlan || isActive || statusText != "" {
+							ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+								if hasEmail || hasPlan || isActive {
+									ui.Row(c).Wrap().GapX(6).GapY(4).AlignItems(ui.Center).Children(func() {
+										if hasEmail {
+											ui.Text(c, acc.Email).FontSize(12).TextColor(t.TextMuted)
+										}
+										if hasEmail && (hasPlan || isActive) {
+											ui.Text(c, "·").FontSize(12).TextColor(t.TextMuted)
+										}
+										if hasPlan {
+											pillBadge(c, q.Plan, t.Accent)
+										}
+										if isActive {
+											pillBadge(c, "当前使用", t.Success)
+										}
+									})
 								}
-								if hasEmail && (hasPlan || isActive) {
-									ui.Text(c, "·").FontSize(12).TextColor(t.TextMuted)
-								}
-								if hasPlan {
-									pillBadge(c, q.Plan, t.Accent)
-								}
-								if isActive {
-									pillBadge(c, "当前使用", t.Success)
+								if statusText != "" {
+									ui.Spacer(c)
+									ui.Text(c, statusText).FontSize(11).TextColor(statusCol)
 								}
 							})
 						}
 
 						ui.Divider(c)
 
-						if loading[acc.UserID] {
+						// 已有历史数据时静默刷新，保持三列进度条不闪烁消失。
+						if !hasQuota && isLoading {
 							ui.Text(c, "正在查询配额与订阅信息...").FontSize(12).TextColor(t.TextMuted)
 						} else if hasQuota {
 							if q.Error != "" {
@@ -1271,6 +1573,22 @@ func (a *GatewayApp) viewAccountsTab(c *ui.Context, t *ui.Theme, activeID string
 			})
 		})
 	})
+}
+
+func formatAccountSyncStatus(t *ui.Theme, isLoading, hasQuota, hasTime bool, updatedAt time.Time, syncErr string) (string, ui.Color) {
+	softGray := t.TextMuted.Mix(t.Background, 0.35)
+	switch {
+	case isLoading && hasQuota:
+		return "刷新中...", softGray
+	case syncErr != "" && hasTime:
+		return "更新于 " + updatedAt.Format("15:04:05") + " · 刷新失败", t.Danger
+	case syncErr != "":
+		return "刷新失败", t.Danger
+	case hasTime:
+		return "更新于 " + updatedAt.Format("15:04:05"), softGray
+	default:
+		return "", softGray
+	}
 }
 
 func viewAccountQuotaColumns(c *ui.Context, t *ui.Theme, userID string, q cc.QuotaInfo) {

@@ -7,6 +7,9 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -900,4 +903,237 @@ func TestRefreshAllQuotasLoadsNonActiveAccountsToo(t *testing.T) {
 		time.Sleep(15 * time.Millisecond)
 	}
 	t.Fatal("timed out waiting for refreshAllQuotas to populate both active and inactive accounts")
+}
+
+func TestQuotaSilentRefreshPreservesBarsAndShowsTimestampAndErrors(t *testing.T) {
+	app := newTestGatewayApp(t, false)
+	app.tab = tabAccounts
+	if err := app.store.Upsert(accounts.Account{
+		UserID:   "u-test",
+		UserName: "TestUser",
+		Email:    "test@example.com",
+		APIKey:   "sk-test",
+	}, true); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+
+	now := time.Date(2026, 11, 29, 11, 10, 5, 0, time.Local)
+	app.nowFn = func() time.Time { return now }
+	app.quotas["u-test"] = cc.QuotaInfo{
+		Plan:           "Go-v1 订阅",
+		HasMonthly:     true,
+		MonthlyCredits: 6.39,
+		MonthlyCap:     10,
+		MonthlyRatio:   0.639,
+		MonthlyResetAt: now.Add(12*time.Hour + 5*time.Minute).UnixMilli(),
+		HasFiveHour:    true,
+		FiveHourUsed:   0,
+		FiveHourCap:    3,
+		FiveHourRatio:  1,
+		HasWeekly:      true,
+		WeeklyUsed:     1.4,
+		WeeklyCap:      6,
+		WeeklyRatio:    4.6 / 6,
+		UpdatedAt:      now,
+	}
+
+	// 1. 静态展示：第 2 行右侧展示「更新于 11:10:05」且位于套餐徽章右侧。
+	tt := ui.NewTester(app.view, 980, 700)
+	planR, okPlan := tt.Find("Go-v1 订阅")
+	updR, okUpd := tt.Find("更新于 11:10:05")
+	if !okPlan || !okUpd {
+		t.Fatalf("expected plan and updated timestamp: plan=%v upd=%v", okPlan, okUpd)
+	}
+	if updR.X <= planR.X || math.Abs(float64(updR.Y-planR.Y)) > 4 {
+		t.Fatalf("expected updated timestamp on right of row 2: plan=%+v upd=%+v", planR, updR)
+	}
+
+	// 2. 已有配额期间再次后台刷新：不隐藏 3 列进度条，右上/第 2 行右侧改为提示「刷新中...」。
+	app.quotaLoading["u-test"] = true
+	ttLoading := ui.NewTester(app.view, 980, 700)
+	if _, ok := ttLoading.Find("正在查询配额与订阅信息..."); ok {
+		t.Fatalf("did not expect silent refresh to hide existing quota bars")
+	}
+	if _, ok := ttLoading.Find("$6.39 / $10"); !ok {
+		t.Fatalf("expected existing monthly dollar amount to stay visible during silent refresh")
+	}
+	if _, ok := ttLoading.Find("刷新中..."); !ok {
+		t.Fatalf("expected subtle loading status on row 2 during silent refresh")
+	}
+
+	// 3. 刷新失败保留旧值并在第 2 行右侧提示「更新于 11:10:05 · 刷新失败」。
+	app.quotaLoading["u-test"] = false
+	app.quotaSyncErr = map[string]string{"u-test": "timeout"}
+	ttErr := ui.NewTester(app.view, 980, 700)
+	if _, ok := ttErr.Find("$6.39 / $10"); !ok {
+		t.Fatalf("expected existing quota bars to stay visible on transient refresh error")
+	}
+	if _, ok := ttErr.Find("更新于 11:10:05 · 刷新失败"); !ok {
+		t.Fatalf("expected preserved timestamp with failure hint")
+	}
+}
+
+func TestQuotaRefreshThrottlingForcedOn429AndBatchLogging(t *testing.T) {
+	var creditsActive float64 = 5.0
+	var creditsSecond float64 = 2.0
+	var fiveHourResetOffset atomic.Int64
+	var failNext atomic.Bool
+	var hitCount atomic.Int32
+	var mu sync.Mutex
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/alpha/billing/credits" {
+			hitCount.Add(1)
+		}
+		if failNext.Load() {
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte("upstream down"))
+			return
+		}
+		auth := r.Header.Get("Authorization")
+		switch r.URL.Path {
+		case "/alpha/whoami":
+			_ = json.NewEncoder(w).Encode(map[string]any{"user_id": auth})
+		case "/alpha/billing/credits":
+			mu.Lock()
+			c := creditsActive
+			if auth == "Bearer sk-second" {
+				c = creditsSecond
+			}
+			mu.Unlock()
+			fiveHour := map[string]any{"used": 0.0, "cap": 3.0, "exceeded": false}
+			if rst := fiveHourResetOffset.Load(); rst > 0 {
+				fiveHour["resetAt"] = rst
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"credits": map[string]any{
+					"planId":         "individual-go-v1",
+					"monthlyCredits": c,
+				},
+				"windowLimits": map[string]any{
+					"fiveHour": fiveHour,
+				},
+			})
+		case "/alpha/billing/subscriptions":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{"planId": "individual-go-v1", "status": "active"},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	var fakeNowMu sync.Mutex
+	fakeNow := time.Date(2026, 11, 29, 11, 0, 0, 0, time.Local)
+	nowFn := func() time.Time {
+		fakeNowMu.Lock()
+		defer fakeNowMu.Unlock()
+		return fakeNow
+	}
+	advance := func(d time.Duration) {
+		fakeNowMu.Lock()
+		fakeNow = fakeNow.Add(d)
+		fakeNowMu.Unlock()
+	}
+
+	app := newTestGatewayApp(t, false)
+	app.client.BaseURL = ts.URL
+	app.nowFn = nowFn
+	app.quotaSyncInterval = 5 * time.Minute
+	_ = app.store.Upsert(accounts.Account{UserID: "u-active", UserName: "ActiveAcc", APIKey: "sk-active"}, true)
+	_ = app.store.Upsert(accounts.Account{UserID: "u-second", UserName: "SecondAcc", APIKey: "sk-second"}, false)
+
+	waitQuotaHits := func(want int32) {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			app.mu.RLock()
+			loading := len(app.quotaLoading)
+			app.mu.RUnlock()
+			if loading == 0 && hitCount.Load() >= want {
+				return
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for hitCount >= %d (got %d)", want, hitCount.Load())
+	}
+
+	// 1. 首次启动全量刷新（共 2 个账号 = 2 次 credits 请求），从无到有变化应记录 1 条系统批摘要日志。
+	fiveHourResetOffset.Store(nowFn().Add(2 * time.Minute).UnixMilli())
+	app.maybeRefreshAllQuotas("启动", true)
+	waitQuotaHits(2)
+	time.Sleep(40 * time.Millisecond)
+
+	entries, _ := app.logStore.Snapshot()
+	if len(entries) != 1 || entries[0].Kind != logging.KindSystem || entries[0].Action != "account.quota_sync" {
+		t.Fatalf("expected 1 startup quota sync summary log, got %+v", entries)
+	}
+
+	// 2. 冷却期内（+1m < 5m），普通 200 对话完成触发不应发请求。
+	advance(1 * time.Minute)
+	app.onProxyChatComplete(http.StatusOK)
+	time.Sleep(80 * time.Millisecond)
+	if got := hitCount.Load(); got != 2 {
+		t.Fatalf("expected 200 within 5m cooldown not to hit upstream, hitCount=%d", got)
+	}
+
+	// 3. 冷却期内窗口 ResetAt 刚过去（now = +2m2s > ResetAt），应补刷一次确认重置。
+	advance(1*time.Minute + 2*time.Second)
+	fiveHourResetOffset.Store(0)
+	mu.Lock()
+	creditsActive = 4.9
+	mu.Unlock()
+	app.maybeRefreshAllQuotas("切页检查", false)
+	waitQuotaHits(4)
+
+	// 4. 冷却期内遇到 429 超限，无视 5 分钟冷却立即强制全刷并记录 1 条超限日志。
+	advance(10 * time.Second)
+	mu.Lock()
+	creditsActive = 4.5
+	mu.Unlock()
+	app.onProxyChatComplete(http.StatusTooManyRequests)
+	waitQuotaHits(6)
+	time.Sleep(40 * time.Millisecond)
+	entries, _ = app.logStore.Snapshot()
+	if entries[0].Action != "account.quota_sync" || !strings.Contains(entries[0].Message, "超限强制") {
+		t.Fatalf("expected latest log to mention 超限强制, got %+v", entries[0])
+	}
+	prevLogCount := len(entries)
+
+	// 5. 超过 5 分钟周期后，切进账号页自动刷新全账号；若余额未变化且无失败，不增加新日志。
+	advance(6 * time.Minute)
+	app.maybeRefreshAllQuotas("切页检查", false)
+	waitQuotaHits(8)
+	time.Sleep(40 * time.Millisecond)
+	entries, _ = app.logStore.Snapshot()
+	if len(entries) != prevLogCount {
+		t.Fatalf("expected unchanged auto-refresh not to add log entries: before=%d after=%d latest=%+v", prevLogCount, len(entries), entries[0])
+	}
+
+	// 6. 手动全刷（即使冷却期内且余额未变化），必记 1 条 KindAction 日志。
+	app.refreshAllQuotasManual()
+	waitQuotaHits(10)
+	time.Sleep(40 * time.Millisecond)
+	entries, _ = app.logStore.Snapshot()
+	if len(entries) != prevLogCount+1 || entries[0].Kind != logging.KindAction || entries[0].Action != "account.quota_sync" {
+		t.Fatalf("expected manual refresh to record 1 action log, got len=%d latest=%+v", len(entries), entries[0])
+	}
+
+	// 7. 后台刷新遇到临时失败：保留上次有效配额值并记失败错误，且写入失败摘要日志。
+	advance(6 * time.Minute)
+	failNext.Store(true)
+	app.maybeRefreshAllQuotas("5分钟周期", false)
+	waitQuotaHits(12)
+	time.Sleep(40 * time.Millisecond)
+	app.mu.RLock()
+	kept := app.quotas["u-active"]
+	syncErr := app.quotaSyncErr["u-active"]
+	app.mu.RUnlock()
+	if kept.Error != "" || kept.MonthlyCredits != 4.5 {
+		t.Fatalf("expected previous valid quota to be preserved on transient error, got %+v", kept)
+	}
+	if syncErr == "" {
+		t.Fatalf("expected quotaSyncErr populated on failed refresh")
+	}
 }
