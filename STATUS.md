@@ -33,6 +33,7 @@
       - `internal/models/catalog.go` 在 `models_current.json` 损坏时备份 `.corrupt`，优先回退读取 `models_previous.json`，再回退 `HardcodedCoreModels()`，并在桌面端通过 `LoadWarning()` 提示告警而不阻塞启动。
       - `internal/accounts/store.go` 修复 `Upsert` 更新已有账号时 `CreatedAt == 0` 死分支并保留原创建时间；`Remove` 改为先删除加密文件（仅忽略 `os.ErrNotExist`）再改内存和写 `index.json`，避免占用删除失败导致重启后孤儿文件复活账号。
       - `internal/proxy/server.go` 修复非流式在部分正文后出现上游错误仍回 `200` 与日志 `502` 冲突的问题；`internal/cc/client.go` 为 `CLIVersion` 读写补齐 `sync.RWMutex` 并发保护（`SetCLIVersion` / `cliVersion`）。
+  20. 应用启动 `ready()` 时从仅刷新当前账号改为调用 `refreshAllQuotas()` 后台全量并发拉取全部账号配额，避免打开「账号与配额」页时未选中账户始终显示待刷新占位；并统一重构三列配额卡片排版（顶行统一「名称 + 剩余百分比」，底行统一「左美元余量 + 右重置倒计时」），同时在 `cc.QuotaInfo` 补充 `MonthlyResetAt`（解析 `/alpha/billing/subscriptions` 的 `currentPeriodEnd`）与 `FiveHourResetAt` 解析及无计时窗口的清晰状态提示。
 - **涉及的文件**：
   - `main.go`
   - `build.ps1`、`build/{portable,setup}/.gitkeep`
