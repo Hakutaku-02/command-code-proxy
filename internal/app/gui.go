@@ -272,9 +272,8 @@ func (a *GatewayApp) ready() {
 	if autoStart {
 		a.startProxy()
 	}
-	if active, err := a.store.Active(); err == nil {
-		a.refreshQuotaAsync(active)
-	}
+	// 启动后后台异步拉取全部账号配额，打开「账号与配额」页即可直接横向对比余量。
+	a.refreshAllQuotas()
 	a.syncTrayLabel()
 }
 
@@ -1275,26 +1274,23 @@ func (a *GatewayApp) viewAccountsTab(c *ui.Context, t *ui.Theme, activeID string
 }
 
 func viewAccountQuotaColumns(c *ui.Context, t *ui.Theme, userID string, q cc.QuotaInfo) {
-	ui.Row(c).Gap(12).AlignItems(ui.Stretch).Children(func() {
+	ui.Row(c).Gap(14).AlignItems(ui.Stretch).Children(func() {
 		if q.HasMonthly {
 			monthlyCap := q.MonthlyCap
 			if monthlyCap <= 0 {
 				monthlyCap = 10
 			}
 			pct := int(q.MonthlyRatio*100 + 0.5)
-			sub := fmt.Sprintf("剩余 %d%%", pct)
 			danger := q.MonthlyCredits <= 0.15
-			if danger {
-				sub += " · 已耗尽"
-			}
+			rightSub := formatWindowResetHint(q.MonthlyResetAt, danger, pct, "已耗尽", "", "按账单周期重置")
 			quotaMiniColumn(
 				c, t,
-				"月度额度",
-				fmt.Sprintf("$%.2f / $%.2f", q.MonthlyCredits, monthlyCap),
+				"月配额",
+				fmt.Sprintf("%d%%", pct),
 				"mbar-"+userID,
 				q.MonthlyRatio,
-				sub,
-				danger,
+				fmt.Sprintf("%s / %s", formatQuotaDollar(q.MonthlyCredits), formatQuotaDollar(monthlyCap)),
+				rightSub,
 			)
 		}
 		if q.HasFiveHour {
@@ -1303,18 +1299,15 @@ func viewAccountQuotaColumns(c *ui.Context, t *ui.Theme, userID string, q cc.Quo
 				rem = 0
 			}
 			pct := int(q.FiveHourRatio*100 + 0.5)
-			sub := fmt.Sprintf("剩余 %.1f / %.1f", rem, q.FiveHourCap)
-			if q.FiveHourExceeded {
-				sub += " · 已超限"
-			}
+			rightSub := formatWindowResetHint(q.FiveHourResetAt, q.FiveHourExceeded, pct, "已超限", "未开始计时", "5h 滚动重置")
 			quotaMiniColumn(
 				c, t,
 				"5 小时配额",
 				fmt.Sprintf("%d%%", pct),
 				"hbar-"+userID,
 				q.FiveHourRatio,
-				sub,
-				q.FiveHourExceeded,
+				fmt.Sprintf("%s / %s", formatQuotaDollar(rem), formatQuotaDollar(q.FiveHourCap)),
+				rightSub,
 			)
 		}
 		if q.HasWeekly {
@@ -1323,31 +1316,36 @@ func viewAccountQuotaColumns(c *ui.Context, t *ui.Theme, userID string, q cc.Quo
 				rem = 0
 			}
 			pct := int(q.WeeklyRatio*100 + 0.5)
-			sub := fmt.Sprintf("剩余 %.1f / %.1f", rem, q.WeeklyCap)
-			if q.WeeklyResetAt > 0 {
-				sub = formatResetCountdown(q.WeeklyResetAt)
-			}
-			if q.WeeklyExceeded {
-				sub += " · 已超限"
-			}
+			rightSub := formatWindowResetHint(q.WeeklyResetAt, q.WeeklyExceeded, pct, "已超限", "未开始计时", "7天滚动重置")
 			quotaMiniColumn(
 				c, t,
 				"周配额",
 				fmt.Sprintf("%d%%", pct),
 				"wbar-"+userID,
 				q.WeeklyRatio,
-				sub,
-				q.WeeklyExceeded,
+				fmt.Sprintf("%s / %s", formatQuotaDollar(rem), formatQuotaDollar(q.WeeklyCap)),
+				rightSub,
 			)
 		}
 	})
 }
 
-func quotaMiniColumn(c *ui.Context, t *ui.Theme, label, metric, barKey string, ratio float64, subText string, danger bool) {
-	subCol := t.TextMuted
-	if danger {
-		subCol = t.Danger
+func formatWindowResetHint(resetAtMs int64, danger bool, pct int, dangerText, idleText, rollingText string) string {
+	if s := formatResetCountdown(resetAtMs); s != "" {
+		return s
 	}
+	if danger && dangerText != "" {
+		return dangerText
+	}
+	if pct >= 100 && idleText != "" {
+		return idleText
+	}
+	return rollingText
+}
+
+func quotaMiniColumn(c *ui.Context, t *ui.Theme, label, metric, barKey string, ratio float64, leftSub, rightSub string) {
+	// 刷新提示统一弱化为淡灰色，保持三列视觉一致。
+	rightCol := t.TextMuted.Mix(t.Background, 0.35)
 	ui.Column(c).Grow(1).Basis(0).Gap(5).Children(func() {
 		ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
 			ui.Text(c, label).FontSize(12).TextColor(t.TextMuted)
@@ -1355,8 +1353,25 @@ func quotaMiniColumn(c *ui.Context, t *ui.Theme, label, metric, barKey string, r
 			ui.Text(c, metric).FontSize(12).Bold()
 		})
 		ui.Progress(c.Key(barKey), ratio).Height(6)
-		ui.Text(c, subText).FontSize(11).TextColor(subCol)
+		ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, leftSub).FontSize(11).TextColor(t.TextMuted)
+			if rightSub != "" {
+				ui.Spacer(c)
+				ui.Text(c, rightSub).FontSize(11).TextColor(rightCol)
+			}
+		})
 	})
+}
+
+func formatQuotaDollar(v float64) string {
+	if v < 0 {
+		v = 0
+	}
+	s := strconv.FormatFloat(v, 'f', 2, 64)
+	if strings.Contains(s, ".") {
+		s = strings.TrimRight(strings.TrimRight(s, "0"), ".")
+	}
+	return "$" + s
 }
 
 func formatResetCountdown(resetAtMs int64) string {
@@ -1371,12 +1386,15 @@ func formatResetCountdown(resetAtMs int64) string {
 	hrs := mins / 60
 	days := hrs / 24
 	if days > 0 {
-		return fmt.Sprintf("将在 %d 天 %d 小时后重置", days, hrs%24)
+		return fmt.Sprintf("%d 天 %d 小时后重置", days, hrs%24)
 	}
 	if hrs > 0 {
-		return fmt.Sprintf("将在 %d 小时 %d 分钟后重置", hrs, mins%60)
+		if mins%60 == 0 {
+			return fmt.Sprintf("%dh后重置", hrs)
+		}
+		return fmt.Sprintf("%dh %dm后重置", hrs, mins%60)
 	}
-	return fmt.Sprintf("将在 %d 分钟后重置", mins)
+	return fmt.Sprintf("%dm后重置", mins)
 }
 
 func buildTrayIconPNG() []byte {

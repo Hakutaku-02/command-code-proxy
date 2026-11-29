@@ -744,20 +744,22 @@ func TestHeaderAlignmentAccountBadgeStatusBarAndTabScopedNotices(t *testing.T) {
 	}
 	app.mu.Lock()
 	app.quotas["u-test"] = cc.QuotaInfo{
-		Plan:           "Go-v1 订阅",
-		HasMonthly:     true,
-		MonthlyCredits: 6.39,
-		MonthlyCap:     10,
-		MonthlyRatio:   0.639,
-		HasFiveHour:    true,
-		FiveHourCap:    3.0,
-		FiveHourUsed:   0.0,
-		FiveHourRatio:  0.99,
-		HasWeekly:      true,
-		WeeklyCap:      6.0,
-		WeeklyUsed:     1.4,
-		WeeklyRatio:    0.77,
-		WeeklyResetAt:  time.Now().Add(4*24*time.Hour + 23*time.Hour).Unix(),
+		Plan:            "Go-v1 订阅",
+		HasMonthly:      true,
+		MonthlyCredits:  6.39,
+		MonthlyCap:      10,
+		MonthlyResetAt:  time.Now().Add(12*24*time.Hour + 5*time.Hour + 30*time.Minute).UnixMilli(),
+		MonthlyRatio:    0.639,
+		HasFiveHour:     true,
+		FiveHourCap:     3.0,
+		FiveHourUsed:    0.0,
+		FiveHourResetAt: time.Now().Add(2*time.Hour + 30*time.Second).UnixMilli(),
+		FiveHourRatio:   0.99,
+		HasWeekly:       true,
+		WeeklyCap:       6.0,
+		WeeklyUsed:      1.4,
+		WeeklyRatio:     0.77,
+		WeeklyResetAt:   time.Now().Add(4*24*time.Hour + 23*time.Hour + 30*time.Minute).UnixMilli(),
 	}
 	app.mu.Unlock()
 	tt.Frame()
@@ -792,7 +794,7 @@ func TestHeaderAlignmentAccountBadgeStatusBarAndTabScopedNotices(t *testing.T) {
 		t.Fatalf("expected plan and active badges vertically aligned on second row: plan=%+v active=%+v", planBadgeR, activeBadgeR)
 	}
 
-	monthlyR, okM := tt.Find("月度额度")
+	monthlyR, okM := tt.Find("月配额")
 	fiveR, okH := tt.Find("5 小时配额")
 	weeklyR, okW := tt.Find("周配额")
 	if !okM || !okH || !okW {
@@ -804,4 +806,98 @@ func TestHeaderAlignmentAccountBadgeStatusBarAndTabScopedNotices(t *testing.T) {
 	if !(monthlyR.X < fiveR.X && fiveR.X < weeklyR.X) {
 		t.Fatalf("expected 3 quota columns ordered left-to-right: m=%+v h=%+v w=%+v", monthlyR, fiveR, weeklyR)
 	}
+
+	// 验证三列顶部右侧统一展示百分比，底部左侧展示金额余量、右侧展示重置倒计时。
+	mPctR, okMPct := tt.Find("64%")
+	mAmtR, okMAmt := tt.Find("$6.39 / $10")
+	mResetR, okMReset := tt.Find("12 天 5 小时后重置")
+	hAmtR, okHAmt := tt.Find("$3 / $3")
+	hResetR, okHReset := tt.Find("2h后重置")
+	wAmtR, okWAmt := tt.Find("$4.6 / $6")
+	wResetR, okWReset := tt.Find("4 天 23 小时后重置")
+	if !okMPct || !okMAmt || !okMReset || !okHAmt || !okHReset || !okWAmt || !okWReset {
+		t.Fatalf("missing unified quota texts: mPct=%v mAmt=%v mReset=%v hAmt=%v hReset=%v wAmt=%v wReset=%v",
+			okMPct, okMAmt, okMReset, okHAmt, okHReset, okWAmt, okWReset)
+	}
+	if math.Abs(float64(monthlyR.Y-mPctR.Y)) > 2 || mPctR.X <= monthlyR.X {
+		t.Fatalf("expected 64%% aligned on right of 月配额 row: label=%+v pct=%+v", monthlyR, mPctR)
+	}
+	if mAmtR.Y <= monthlyR.Y+monthlyR.H {
+		t.Fatalf("expected monthly dollar amount below bar: label=%+v amt=%+v", monthlyR, mAmtR)
+	}
+	if math.Abs(float64(mAmtR.Y-mResetR.Y)) > 2 || mResetR.X <= mAmtR.X {
+		t.Fatalf("expected monthly amount left and countdown right: amt=%+v reset=%+v", mAmtR, mResetR)
+	}
+	if math.Abs(float64(hAmtR.Y-hResetR.Y)) > 2 || hResetR.X <= hAmtR.X {
+		t.Fatalf("expected 5h amount left and countdown right: amt=%+v reset=%+v", hAmtR, hResetR)
+	}
+	if math.Abs(float64(wAmtR.Y-wResetR.Y)) > 2 || wResetR.X <= wAmtR.X {
+		t.Fatalf("expected weekly amount left and countdown right: amt=%+v reset=%+v", wAmtR, wResetR)
+	}
+}
+
+func TestRefreshAllQuotasLoadsNonActiveAccountsToo(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth := r.Header.Get("Authorization")
+		switch r.URL.Path {
+		case "/alpha/whoami":
+			_ = json.NewEncoder(w).Encode(map[string]any{"user_id": auth})
+		case "/alpha/billing/credits":
+			credits := 5.0
+			if auth == "Bearer sk-second" {
+				credits = 1.25
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"credits": map[string]any{
+					"planId":         "individual-go-v1",
+					"monthlyCredits": credits,
+				},
+			})
+		case "/alpha/billing/subscriptions":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{"planId": "individual-go-v1", "status": "active"},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	app := newTestGatewayApp(t, false)
+	app.client.BaseURL = ts.URL
+	if err := app.store.Upsert(accounts.Account{
+		UserID:   "u-active",
+		UserName: "ActiveAcc",
+		Email:    "active@example.com",
+		APIKey:   "sk-active",
+	}, true); err != nil {
+		t.Fatalf("Upsert active account: %v", err)
+	}
+	if err := app.store.Upsert(accounts.Account{
+		UserID:   "u-second",
+		UserName: "SecondAcc",
+		Email:    "second@example.com",
+		APIKey:   "sk-second",
+	}, false); err != nil {
+		t.Fatalf("Upsert second account: %v", err)
+	}
+
+	app.refreshAllQuotas()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		app.mu.RLock()
+		q1, ok1 := app.quotas["u-active"]
+		q2, ok2 := app.quotas["u-second"]
+		loadingCount := len(app.quotaLoading)
+		app.mu.RUnlock()
+		if ok1 && ok2 && loadingCount == 0 {
+			if q1.MonthlyCredits != 5.0 || q2.MonthlyCredits != 1.25 {
+				t.Fatalf("unexpected quotas loaded: active=%+v second=%+v", q1, q2)
+			}
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatal("timed out waiting for refreshAllQuotas to populate both active and inactive accounts")
 }
