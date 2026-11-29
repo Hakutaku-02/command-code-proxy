@@ -52,6 +52,7 @@ type Server struct {
 	stats        Stats
 	maxBodyBytes int64
 	onUpdate     func()
+	onChatDone   func(status int)
 }
 
 // SetStatsStore 绑定持久化统计存储，用于记录经过网关的每次 AI 请求。
@@ -66,6 +67,22 @@ func (s *Server) SetLogStore(ls *logging.Store) {
 	s.mu.Lock()
 	s.logStore = ls
 	s.mu.Unlock()
+}
+
+// SetOnChatComplete 绑定对话请求完成回调，用于通知上层按需同步账号配额。
+func (s *Server) SetOnChatComplete(fn func(status int)) {
+	s.mu.Lock()
+	s.onChatDone = fn
+	s.mu.Unlock()
+}
+
+func (s *Server) notifyChatComplete(status int) {
+	s.mu.RLock()
+	fn := s.onChatDone
+	s.mu.RUnlock()
+	if fn != nil {
+		fn(status)
+	}
 }
 
 // NewServer 创建网关服务实例；onUpdate 在状态或统计变化时触发（供 GUI 刷新）。
@@ -429,6 +446,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			RequestBytes: reqBytes,
 		}, msg, nreq.WorkingDir, nreq.Stream, 0)
 		writeErrorJSON(w, resp.StatusCode, "upstream_error", msg)
+		s.notifyChatComplete(resp.StatusCode)
 		return
 	}
 
@@ -470,6 +488,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		CacheReadTokens: usage.CacheReadTokens,
 		ReasoningTokens: usage.ReasoningTokens,
 	}, streamErr, nreq.WorkingDir, nreq.Stream, toolCalls)
+	s.notifyChatComplete(status)
 }
 
 func firstHeaderOrQuery(r *http.Request, headerKey, queryKey string) string {

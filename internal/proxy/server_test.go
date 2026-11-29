@@ -714,3 +714,48 @@ func TestUpdateConfigConcurrentWithRequestsNoRace(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestServerSetOnChatCompleteReportsStatus(t *testing.T) {
+	var upstreamStatus int
+	srv, _, gw, cleanup := setupTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if upstreamStatus == http.StatusTooManyRequests {
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = io.WriteString(w, `{"error":"rate limit"}`)
+			return
+		}
+		_, _ = io.WriteString(w, "{\"type\":\"text-delta\",\"text\":\"ok\"}\n{\"type\":\"finish\",\"finishReason\":\"stop\"}\n")
+	})
+	defer cleanup()
+
+	var mu sync.Mutex
+	var statuses []int
+	srv.SetOnChatComplete(func(status int) {
+		mu.Lock()
+		statuses = append(statuses, status)
+		mu.Unlock()
+	})
+
+	// 1. 正常请求应触发回调 status=200
+	upstreamStatus = http.StatusOK
+	resp, err := http.Post(gw.URL+"/v1/chat/completions", "application/json",
+		strings.NewReader(`{"model":"deepseek/deepseek-v4.1-flash","stream":false,"messages":[{"role":"user","content":"hi"}]}`))
+	if err != nil {
+		t.Fatalf("POST 200: %v", err)
+	}
+	resp.Body.Close()
+
+	// 2. 上游返回 429 时也应触发回调 status=429
+	upstreamStatus = http.StatusTooManyRequests
+	resp2, err := http.Post(gw.URL+"/v1/chat/completions", "application/json",
+		strings.NewReader(`{"model":"deepseek/deepseek-v4.1-flash","stream":false,"messages":[{"role":"user","content":"hi"}]}`))
+	if err != nil {
+		t.Fatalf("POST 429: %v", err)
+	}
+	resp2.Body.Close()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(statuses) != 2 || statuses[0] != http.StatusOK || statuses[1] != http.StatusTooManyRequests {
+		t.Fatalf("unexpected onChatComplete statuses: %v", statuses)
+	}
+}
