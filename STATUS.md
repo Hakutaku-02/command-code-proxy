@@ -36,6 +36,7 @@
   20. 应用启动 `ready()` 时从仅刷新当前账号改为调用 `refreshAllQuotas()` 后台全量并发拉取全部账号配额，避免打开「账号与配额」页时未选中账户始终显示待刷新占位；并统一重构三列配额卡片排版（顶行统一「名称 + 剩余百分比」，底行统一「左美元余量 + 右重置倒计时」），同时在 `cc.QuotaInfo` 补充 `MonthlyResetAt`（解析 `/alpha/billing/subscriptions` 的 `currentPeriodEnd`）与 `FiveHourResetAt` 解析及无计时窗口的清晰状态提示。
   21. 实现 5 分钟周期的配额自动同步与事件协同刷新（`internal/proxy/server.go`、`internal/app/gui.go`）：新增 `proxy.Server.SetOnChatComplete` 回调，在常规对话受 5 分钟节流保护的前提下，遇到 `402/429` 超限报错无视冷却立即全量强制刷新；后台 1 分钟轻量检查配合 5 分钟周期全刷（窗口 `ResetAt` 到期补刷、切至「账号与配额」页或恢复窗口过期补刷，并在停留账号页时每分钟刷新倒计时）；账号卡片第 2 行右侧展示淡灰 `更新于 HH:MM:SS`，后台静默刷新期间保留旧进度条不隐藏并仅在异常时保留旧值提示 `刷新失败`；按批写入一条 `account.quota_sync` 汇总日志（自动刷新仅在配额变化或失败时落盘防刷屏，手动刷新与超限强制每次必记）。
   22. 将默认配置 `config.Default().AutoStartProxy` 由 `true` 调整为 `false`（保留「概览与设置」中的「启动时自动开启代理」开关，默认打开应用时代理保持停止，需用户手动点击「启动代理」后再监听）。
+  23. 接入 Matt Pocock 工程技能套件（`/setup-matt-pocock-skills`）：确立本仓库的议题追踪为 GitHub Issues（`Hakutaku-02/command-code-proxy`，经 `gh` CLI），triage 五档标签沿用默认角色名并已全部在远端创建（`needs-triage`、`needs-info`、`ready-for-agent`、`ready-for-human`，`wontfix` 复用仓库原有标签），领域文档采用单上下文布局（根目录 `GLOSSARY.md` + `docs/adr/`）。本机已安装 GitHub CLI 2.106.0 并完成 `hakutaku-02` 账号登录。
 - **涉及的文件**：
   - `main.go`
   - `build.ps1`、`build/{portable,setup}/.gitkeep`
@@ -48,6 +49,7 @@
   - `internal/proxy/{translate.go,server.go,server_test.go}`
   - `internal/app/{gui.go,model_picker.go,overview_charts.go,stats_view.go,logs_view.go,stats_view_test.go,logs_view_test.go}`
   - `go.mod`、`go.sum`、`.gitignore`、`STATUS.md`
+  - `AGENTS.md`、`docs/agents/{issue-tracker,triage-labels,domain}.md`
 - **接口契约变化**：外部 HTTP 接口无变化；内部 `proxy.Server.Snapshot()` 简化为仅返回 `Stats`，日志读写统一由 `logging.Store` 承载，回读历史日志文件时自动跳过不含 `kind` 的旧格式行。
 
 ## 三、已知风险点
