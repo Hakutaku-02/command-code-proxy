@@ -8,6 +8,10 @@
 *.exe~
 *.log
 build/*/logs/
+build/staging/
+build/installtest/
+# windres 生成的 Windows 资源，构建时由 build.ps1 重新产出
+rsrc_*.syso
 scratch/
 
 
