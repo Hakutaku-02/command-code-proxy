@@ -2,13 +2,8 @@
 package app
 
 import (
-	"bytes"
 	"context"
 	"fmt"
-	"image"
-	"image/color"
-	"image/draw"
-	"image/png"
 	"log"
 	"math"
 	"net/http"
@@ -239,6 +234,12 @@ func (a *GatewayApp) ready() {
 		Content:   ui.View(a.view),
 	})
 
+	// 标题栏与任务栏按钮使用与打包产物一致的图标；失败不阻塞启动。
+	if err := a.win.SetIcon(windowIconPNG); err != nil {
+		log.Printf("设置窗口图标失败: %v", err)
+		a.logSystem(logging.LevelWarn, "app.icon", "设置窗口图标失败", "", err.Error())
+	}
+
 	a.win.OnClose(func(e *mygo.CloseEvent) {
 		a.mu.RLock()
 		hideToTray := a.cfg.CloseToTray
@@ -263,7 +264,7 @@ func (a *GatewayApp) ready() {
 
 	tray, err := mygo.NewTray(mygo.TrayOptions{
 		ID:      "cmdc-proxy-tray",
-		Icon:    buildTrayIconPNG(),
+		Icon:    trayIconPNG,
 		ToolTip: "Command Code 本地网关",
 		Menu:    menu,
 	})
@@ -1713,17 +1714,4 @@ func formatResetCountdown(resetAtMs int64) string {
 		return fmt.Sprintf("%dh %dm后重置", hrs, mins%60)
 	}
 	return fmt.Sprintf("%dm后重置", mins)
-}
-
-func buildTrayIconPNG() []byte {
-	img := image.NewNRGBA(image.Rect(0, 0, 32, 32))
-	bg := color.NRGBA{R: 37, G: 99, B: 235, A: 255}
-	fg := color.NRGBA{R: 255, G: 255, B: 255, A: 255}
-	draw.Draw(img, image.Rect(2, 2, 30, 30), image.NewUniform(bg), image.Point{}, draw.Src)
-	draw.Draw(img, image.Rect(8, 10, 24, 13), image.NewUniform(fg), image.Point{}, draw.Src)
-	draw.Draw(img, image.Rect(8, 15, 20, 18), image.NewUniform(fg), image.Point{}, draw.Src)
-	draw.Draw(img, image.Rect(8, 20, 24, 23), image.NewUniform(fg), image.Point{}, draw.Src)
-	var buf bytes.Buffer
-	_ = png.Encode(&buf, img)
-	return buf.Bytes()
 }
