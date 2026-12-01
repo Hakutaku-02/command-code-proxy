@@ -9,3 +9,8 @@
 *.log
 build/*/logs/
 scratch/
+
+
+# 忽略本机 AI 代理技能配置（每台机器各自维护，不入库）
+AGENTS.md
+docs/agents/
