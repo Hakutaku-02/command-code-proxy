@@ -609,8 +609,8 @@ func TestHeaderAlignmentAccountBadgeStatusBarAndTabScopedNotices(t *testing.T) {
 
 	tt := ui.NewTester(app.view, 980, 700)
 
-	// 1. 标题「Command Code 本地网关」与「复制地址」「启动代理」按钮水平中心对齐，未登录展示橙色账号徽章，状态栏为「已停止」
-	titleR, okT := tt.Find("Command Code 本地网关")
+	// 1. 标题「Parcel」与「复制地址」「启动代理」按钮水平中心对齐，未登录展示橙色账号徽章，状态栏为「已停止」
+	titleR, okT := tt.Find("Parcel")
 	copyR, okC := tt.Find("复制地址")
 	startR, okS := tt.Find("启动代理")
 	if !okT || !okC || !okS {

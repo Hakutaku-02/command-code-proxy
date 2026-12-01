@@ -222,10 +222,14 @@ func Run() error {
 	return mygo.App.Run()
 }
 
+// displayName 是全部对外可见的产品名。仅影响界面与安装包文案，
+// 配置目录、日志目录、托盘 ID、注册表路径一律沿用旧值，避免升级时丢失账号数据。
+const displayName = "Parcel"
+
 func (a *GatewayApp) ready() {
 	startHidden := os.Getenv("CMDC_PROXY_START_HIDDEN") == "1"
 	a.win = mygo.NewWindow(mygo.WindowOptions{
-		Title:     "Command Code 本地网关",
+		Title:     displayName,
 		Width:     980,
 		Height:    700,
 		MinWidth:  740,
@@ -265,7 +269,7 @@ func (a *GatewayApp) ready() {
 	tray, err := mygo.NewTray(mygo.TrayOptions{
 		ID:      "cmdc-proxy-tray",
 		Icon:    trayIconPNG,
-		ToolTip: "Command Code 本地网关",
+		ToolTip: displayName,
 		Menu:    menu,
 	})
 	if err != nil {
@@ -342,9 +346,9 @@ func (a *GatewayApp) syncTrayLabel() {
 	}
 	if a.tray != nil {
 		if stats.Running {
-			a.tray.SetToolTip("CMDC 网关运行中: " + a.baseURL())
+			a.tray.SetToolTip(displayName + " 运行中: " + a.baseURL())
 		} else {
-			a.tray.SetToolTip("CMDC 网关已停止")
+			a.tray.SetToolTip(displayName + " 已停止")
 		}
 	}
 }
@@ -960,7 +964,7 @@ func pillBadge(c *ui.Context, text string, col ui.Color) ui.Element {
 func (a *GatewayApp) viewHeader(c *ui.Context, t *ui.Theme, stats proxy.Stats, active accounts.Account) {
 	ui.Column(c).Gap(6).Children(func() {
 		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, "Command Code 本地网关").FontSize(19).Bold()
+			ui.Text(c, displayName).FontSize(19).Bold()
 			ui.Spacer(c)
 			if ui.Button(c, "复制地址").Clicked() {
 				a.copyBaseURL()
@@ -1281,11 +1285,11 @@ func (a *GatewayApp) viewModelsTab(c *ui.Context, t *ui.Theme) {
 							}
 						}
 						ui.Column(c).Grow(1).Gap(4).Children(func() {
-							displayName := item.Name
-							if displayName == "" {
-								displayName = item.ID
+							label := item.Name
+							if label == "" {
+								label = item.ID
 							}
-							ui.Text(c, displayName).FontSize(13).Bold()
+							ui.Text(c, label).FontSize(13).Bold()
 							ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 								ui.Text(c, item.ID).FontSize(11).TextColor(t.TextMuted)
 								if ui.Button(c.Key("mcopy-"+item.ID), "复制 ID").Padding(2, 8).FontSize(11).Clicked() {
@@ -1715,3 +1719,4 @@ func formatResetCountdown(resetAtMs int64) string {
 	}
 	return fmt.Sprintf("%dm后重置", mins)
 }
+

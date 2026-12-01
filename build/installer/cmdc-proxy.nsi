@@ -26,8 +26,8 @@ Unicode true
 !endif
 
 !define APP_NAME "cmdc-proxy"
-!define APP_DISPLAY_NAME "Command Code 本地网关"
-!define APP_PUBLISHER "cmdc-proxy"
+!define APP_DISPLAY_NAME "Parcel"
+!define APP_PUBLISHER "Parcel"
 !define APP_EXE "cmdc-proxy.exe"
 !define APP_REGKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\cmdc-proxy"
 !define APP_DATA_DIR "$APPDATA\cmdc-pak"
