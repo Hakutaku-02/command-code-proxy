@@ -37,7 +37,8 @@
   21. 实现 5 分钟周期的配额自动同步与事件协同刷新（`internal/proxy/server.go`、`internal/app/gui.go`）：新增 `proxy.Server.SetOnChatComplete` 回调，在常规对话受 5 分钟节流保护的前提下，遇到 `402/429` 超限报错无视冷却立即全量强制刷新；后台 1 分钟轻量检查配合 5 分钟周期全刷（窗口 `ResetAt` 到期补刷、切至「账号与配额」页或恢复窗口过期补刷，并在停留账号页时每分钟刷新倒计时）；账号卡片第 2 行右侧展示淡灰 `更新于 HH:MM:SS`，后台静默刷新期间保留旧进度条不隐藏并仅在异常时保留旧值提示 `刷新失败`；按批写入一条 `account.quota_sync` 汇总日志（自动刷新仅在配额变化或失败时落盘防刷屏，手动刷新与超限强制每次必记）。
   22. 将默认配置 `config.Default().AutoStartProxy` 由 `true` 调整为 `false`（保留「概览与设置」中的「启动时自动开启代理」开关，默认打开应用时代理保持停止，需用户手动点击「启动代理」后再监听）。
   23. 接入 Matt Pocock 工程技能套件（`/setup-matt-pocock-skills`）：确立本仓库的议题追踪为 GitHub Issues（`Hakutaku-02/command-code-proxy`，经 `gh` CLI），triage 五档标签沿用默认角色名并已全部在远端创建（`needs-triage`、`needs-info`、`ready-for-agent`、`ready-for-human`，`wontfix` 复用仓库原有标签），领域文档采用单上下文布局（根目录 `GLOSSARY.md` + `docs/adr/`）。本机已安装 GitHub CLI 2.106.0 并完成 `hakutaku-02` 账号登录。该套配置属于本机环境私有约定，`AGENTS.md` 与 `docs/agents/` 已写入 `.gitignore` 并从 Git 索引移除（磁盘文件保留），不入库、不参与版本分发。
-  24. 新增并美化根目录 `README.md`：采用居中 Logo/徽章/锚点导航头部、Mermaid 工作原理图、结构化表格（核心特性/五大桌面页签/默认模型/打包产物/数据路径）、折叠式目录树及 GitHub Alert 提示块，完整说明项目与产品显示名关系（`cmdc-proxy` / `Parcel`）、OpenAI 兼容接口能力、快速上手与已知限制。
+  24. 修复安装版多次点击快捷方式出现多个实例的问题（`internal/app/gui.go`）：`Run()` 最开头先 `SetName(appName)` 再 `RequestSingleInstanceLock()`，第二次启动仅把命令行转发给已有实例后返回 false 并立即退出，避免多进程并发读写同一配置目录、日志文件与争抢 11459 端口；新增 `appName` 常量承载锁身份（刻意不复用 `displayName`，改品牌名不改变锁标识），并注册 `OnSecondInstance` 把已有窗口唤回前台、`showWindow` 补最小化还原。实机回归：连续三次启动后仅保留 1 个进程，第 2、3 次均在 82ms 内自行退出，`go test ./...` 全绿。
+  25. 新增并美化根目录 `README.md`：采用居中 Logo/徽章/锚点导航头部、Mermaid 工作原理图、结构化表格（核心特性/五大桌面页签/默认模型/打包产物/数据路径）、折叠式目录树及 GitHub Alert 提示块，完整说明项目与产品显示名关系（`cmdc-proxy` / `Parcel`）、OpenAI 兼容接口能力、快速上手与已知限制。
 - **涉及的文件**：
   - `README.md`
   - `main.go`
@@ -60,7 +61,9 @@
 2. 账号加密密钥依赖当前 Windows 机器标识（`MachineGuid` / `MachineID`），跨设备复制账号文件或系统重装后无法解密旧文件，需重新扫码/OAuth 登录。
 3. 若接入完全不携带任何工作目录描述（也不传 `x-cwd`）且无 `system` 提示词的极简客户端，上游仍会按 `"."` 注入默认系统提示词（工作目录显示 `.`，不再泄露网关磁盘路径）。
 4. 本次升级前遗留的不含 `kind` 字段的旧版 `.log` 行在启动回读「运行日志」界面时会被跳过（磁盘原文件仍保留，可手动查阅），新产生的请求、操作与系统事件均按新结构落盘。
+5. 单实例锁由 mygo 的锁文件 + 本地 socket 实现，锁身份取自 `appName`。若覆盖升级时旧版（无锁）进程仍在运行，新版无法接管旧实例（安装器 `cmdc-proxy.nsi` 会先 `taskkill` 掉旧进程，实际影响极小）；若锁文件目录不可写，mygo 会退回「当单实例继续启动」，不会阻塞用户打开程序。
 
 ## 四、下次最该做的事
 
-1. 关闭正在运行的 `cmdc-proxy.exe`（若有）后运行 `.\build.ps1` 重新编译双版本产物，实机验证界面 5 分钟同步、静默刷新、更新时间展示与代理默认关闭启动，再按需排期处理剩余理论/可选项（如 OAuth `/callback/complete` 的 `state` 校验、`gui.go` 托盘读取状态加锁）。
+1. 重新运行 `.\build.ps1 -Target all` 产出含单实例修复的便携版与安装包，安装后实机验证：窗口隐藏到托盘时点击桌面快捷方式应把已有窗口唤回前台，且任务管理器中始终只有一个 `cmdc-proxy.exe`。
+2. 关闭正在运行的 `cmdc-proxy.exe`（若有）后运行 `.\build.ps1` 重新编译双版本产物，实机验证界面 5 分钟同步、静默刷新、更新时间展示与代理默认关闭启动，再按需排期处理剩余理论/可选项（如 OAuth `/callback/complete` 的 `state` 校验、`gui.go` 托盘读取状态加锁）。

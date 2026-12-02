@@ -117,6 +117,13 @@ type GatewayApp struct {
 
 // Run 初始化配置、账号存储、模型目录与本地代理并启动 mygo 主事件循环。
 func Run() error {
+	// 单实例守卫必须在任何文件 IO 之前：第二次启动会把自己的命令行转发给
+	// 已有实例后返回 false，本进程立即退出。否则多份进程会同时读写同一个
+	// 配置目录与日志文件、争抢同一监听端口，并注册同一个托盘 ID。
+	mygo.App.SetName(appName)
+	if !mygo.App.RequestSingleInstanceLock() {
+		return nil
+	}
 	cfgDir, err := config.ResolveDir()
 	if err != nil {
 		return err
@@ -205,7 +212,6 @@ func Run() error {
 	}
 	app.logSystem(logging.LevelInfo, "app.startup", "应用初始化完成", fmt.Sprintf("%s:%d", cfg.ListenHost, cfg.Port), "")
 
-	mygo.App.SetName("CMDC Proxy")
 	mygo.App.OnBeforeQuit(func(*mygo.QuitEvent) {
 		app.quitting = true
 		app.stopQuotaSyncLoop()
@@ -218,6 +224,8 @@ func Run() error {
 			_ = app.logStore.Close()
 		}
 	})
+	// 第二次启动时把已有窗口叫回前台；窗口可能还没建好，showWindow 自带判空。
+	mygo.App.OnSecondInstance(func([]string, string) { app.showWindow() })
 	mygo.App.WhenReady(app.ready)
 	return mygo.App.Run()
 }
@@ -225,6 +233,11 @@ func Run() error {
 // displayName 是全部对外可见的产品名。仅影响界面与安装包文案，
 // 配置目录、日志目录、托盘 ID、注册表路径一律沿用旧值，避免升级时丢失账号数据。
 const displayName = "Parcel"
+
+// appName 是单实例锁与系统托盘共用的应用标识。锁的身份取自它，
+// 因此必须在 RequestSingleInstanceLock 之前确定，且跨版本保持稳定；
+// 刻意不复用 displayName，改品牌名不会连带改变锁身份。
+const appName = "CMDC Proxy"
 
 func (a *GatewayApp) ready() {
 	startHidden := os.Getenv("CMDC_PROXY_START_HIDDEN") == "1"
@@ -355,6 +368,10 @@ func (a *GatewayApp) syncTrayLabel() {
 
 func (a *GatewayApp) showWindow() {
 	if a.win != nil {
+		// 最小化的窗口只 Show 不会回到前台，先还原。
+		if a.win.IsMinimized() {
+			a.win.Restore()
+		}
 		a.win.Show()
 		a.win.Invalidate()
 	}
