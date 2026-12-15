@@ -11,7 +11,7 @@
 - **修改与构建的功能**：
   1. 初始化仅面向 Command Code 的轻量级原生桌面网关（MyGo Native UI + 系统托盘常驻）。
   2. 兼容原版 AES-256-GCM 账号池读取，修复 OAuth `/callback` 表单解析及 `/callback/complete` 跳转前端口提前关闭的问题。
-  3. 对齐 `/alpha/generate` 上游封包结构（`config`、`memory`、`params`、part 数组格式 `messages`、`tools` 与 `totalUsage` 用量提取），仅暴露 `GET /v1/models` 和 `POST /v1/chat/completions`。
+  3. 对齐 `/v1/generate` 上游封包结构（`config`、`memory`、`params`、`threadId`、part 数组格式 `messages`、`tools` 与 `totalUsage` 用量提取），仅暴露 `GET /v1/models` 和 `POST /v1/chat/completions`。
   4. 建立核心三模型 + 官网 Go 订阅模型双配置文件机制（`models_current.json` / `models_previous.json`），支持 GUI 开关、增删与回退。
   5. 对齐原版 0.8.5 / 0.86.1 配额解析（月度余额、5 小时窗口、周窗口与重置倒计时）及 `plan_id` 上限查表，并在桌面端渲染三项进度条。
   6. 移除网关 `os.Getwd()` 假路径回退，改为自动嗅探 MiniMax Code / DeepseekHarness 等客户端携带的真实工作目录（无则回退 `"."`），规范化流式/非流式 `finish_reason`（`"tool-calls"` → `"tool_calls"`）、过滤 `tool-input-delta` 等上游内部事件防止工具参数 JSON 泄漏进正文，并补全 `x-cli-environment: production` 请求头。
@@ -39,6 +39,7 @@
   23. 接入 Matt Pocock 工程技能套件（`/setup-matt-pocock-skills`）：确立本仓库的议题追踪为 GitHub Issues（`Hakutaku-02/command-code-proxy`，经 `gh` CLI），triage 五档标签沿用默认角色名并已全部在远端创建（`needs-triage`、`needs-info`、`ready-for-agent`、`ready-for-human`，`wontfix` 复用仓库原有标签），领域文档采用单上下文布局（根目录 `GLOSSARY.md` + `docs/adr/`）。本机已安装 GitHub CLI 2.106.0 并完成 `hakutaku-02` 账号登录。该套配置属于本机环境私有约定，`AGENTS.md` 与 `docs/agents/` 已写入 `.gitignore` 并从 Git 索引移除（磁盘文件保留），不入库、不参与版本分发。
   24. 修复安装版多次点击快捷方式出现多个实例的问题（`internal/app/gui.go`）：`Run()` 最开头先 `SetName(appName)` 再 `RequestSingleInstanceLock()`，第二次启动仅把命令行转发给已有实例后返回 false 并立即退出，避免多进程并发读写同一配置目录、日志文件与争抢 11459 端口；新增 `appName` 常量承载锁身份（刻意不复用 `displayName`，改品牌名不改变锁标识），并注册 `OnSecondInstance` 把已有窗口唤回前台、`showWindow` 补最小化还原。实机回归：连续三次启动后仅保留 1 个进程，第 2、3 次均在 82ms 内自行退出，`go test ./...` 全绿。
   25. 新增并美化根目录 `README.md`：采用居中 Logo/徽章/锚点导航头部、Mermaid 工作原理图、结构化表格（核心特性/五大桌面页签/默认模型/打包产物/数据路径）、折叠式目录树及 GitHub Alert 提示块，完整说明项目与产品显示名关系（`cmdc-proxy` / `Parcel`）、OpenAI 兼容接口能力、快速上手与已知限制。
+  26. 对齐 `command-code@1.96.2` 迁移至 Command Code API v1（`internal/config/config.go`、`internal/cc/client.go`、`internal/proxy/{translate,server}.go`）：将上游端点由 `/alpha/*` 迁至 `/v1/generate`、`/v1/whoami`、`/v1/billing/credits` 与 `/v1/billing/subscriptions`（支持 `orgId` 透传）；将最低/默认 CLI 版本基线升至 `1.96.0` / `1.96.2` 并自动升级旧配置与跳过低于 `1.96.0` 的本机 CLI，补充 `NPM_CONFIG_PREFIX` 与 `PATH` 路径探测；新增 `x-cli-surface: cli`、移除废弃的 `x-co-flag`、在 `/v1/generate` 顶层对齐 `memory: null` 与 UUID `threadId`，并增强 `403 upgrade_required` 等上游 JSON 错误解析。
 - **涉及的文件**：
   - `README.md`
   - `main.go`
@@ -53,11 +54,11 @@
   - `internal/app/{gui.go,model_picker.go,overview_charts.go,stats_view.go,logs_view.go,stats_view_test.go,logs_view_test.go}`
   - `go.mod`、`go.sum`、`.gitignore`、`STATUS.md`
   - `AGENTS.md`、`docs/agents/{issue-tracker,triage-labels,domain}.md`（本机私有，已由 `.gitignore` 排除入库）
-- **接口契约变化**：外部 HTTP 接口无变化；内部 `proxy.Server.Snapshot()` 简化为仅返回 `Stats`，日志读写统一由 `logging.Store` 承载，回读历史日志文件时自动跳过不含 `kind` 的旧格式行。
+- **接口契约变化**：外部 HTTP 接口无变化；上游客户端转发路径迁至 `/v1/*`（`memory: null`、UUID `threadId`、`x-cli-surface: cli`），`config.Normalize()` 会自动将低于 `1.96.0` 的已存 `command_code_version` 升至 `1.96.2`；内部 `proxy.Server.Snapshot()` 简化为仅返回 `Stats`，日志读写统一由 `logging.Store` 承载，回读历史日志文件时自动跳过不含 `kind` 的旧格式行。
 
 ## 三、已知风险点
 
-1. Command Code `/alpha/generate`、`/alpha/billing/credits` 等属于非公开上游接口，若官方后续变更请求体或响应字段结构，需要同步跟进解析逻辑；且虽然本地网关已放宽到 `128 MiB`，若极端超长图文上下文触及 Command Code 上游自身限制，上游仍可能拒收（现已可在本地日志中直接查看 `request_bytes`、`stage` 与完整上游错误）。
+1. Command Code `/v1/generate`、`/v1/billing/credits` 等属于非公开上游接口，且官方自 2026-12-15 起明确声明 `$1 Go` 套餐仅限官方客户端使用、禁止第三方代理/脚本（存在服务端风控拦截或后续再次变更协议字段的风险）；虽然本地网关已放宽请求体上限到 `128 MiB` 并兼容 `403 upgrade_required` 错误透传，极端超长上下文或套餐策略拦截仍可能被上游拒收（可在本地日志中直接查看 `request_bytes`、`stage` 与完整上游错误）。
 2. 账号加密密钥依赖当前 Windows 机器标识（`MachineGuid` / `MachineID`），跨设备复制账号文件或系统重装后无法解密旧文件，需重新扫码/OAuth 登录。
 3. 若接入完全不携带任何工作目录描述（也不传 `x-cwd`）且无 `system` 提示词的极简客户端，上游仍会按 `"."` 注入默认系统提示词（工作目录显示 `.`，不再泄露网关磁盘路径）。
 4. 本次升级前遗留的不含 `kind` 字段的旧版 `.log` 行在启动回读「运行日志」界面时会被跳过（磁盘原文件仍保留，可手动查阅），新产生的请求、操作与系统事件均按新结构落盘。

@@ -45,7 +45,7 @@ flowchart LR
         GW --> Guard
         Guard -. 事件/日志 .-> UI
     end
-    Upstream["Command Code 上游<br/>/alpha/generate · /alpha/billing/*"]
+    Upstream["Command Code 上游<br/>/v1/generate · /v1/billing/*"]
 
     Client -- "OpenAI 协议 (占位 API Key)" --> GW
     Guard -- "上游封包 + 当前账号凭据" --> Upstream
