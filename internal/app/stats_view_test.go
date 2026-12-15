@@ -1137,3 +1137,41 @@ func TestQuotaRefreshThrottlingForcedOn429AndBatchLogging(t *testing.T) {
 		t.Fatalf("expected quotaSyncErr populated on failed refresh")
 	}
 }
+
+func TestOnProxyVersionUpgradePersistsAndLogs(t *testing.T) {
+	cfgDir := t.TempDir()
+	logStore, err := logging.NewStore("")
+	if err != nil {
+		t.Fatalf("logging.NewStore: %v", err)
+	}
+	app := &GatewayApp{
+		configDir: cfgDir,
+		logStore:  logStore,
+		cfg: config.Config{
+			ListenHost:         config.DefaultListenHost,
+			Port:               config.DefaultPort,
+			CommandCodeVersion: "1.96.2",
+		},
+	}
+
+	app.onProxyVersionUpgrade("1.98.0")
+
+	loaded, err := config.Load(cfgDir)
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+	if loaded.CommandCodeVersion != "1.98.0" {
+		t.Fatalf("expected persisted command_code_version=1.98.0, got %q", loaded.CommandCodeVersion)
+	}
+	entries, _ := logStore.Snapshot()
+	if len(entries) == 0 || entries[0].Action != "proxy.version" || entries[0].Target != "1.98.0" {
+		t.Fatalf("expected proxy.version system log for 1.98.0, got %+v", entries)
+	}
+
+	// 更低版本号不应覆盖已升级的配置。
+	app.onProxyVersionUpgrade("1.96.5")
+	loaded2, _ := config.Load(cfgDir)
+	if loaded2.CommandCodeVersion != "1.98.0" {
+		t.Fatalf("expected version not downgraded to 1.96.5, got %q", loaded2.CommandCodeVersion)
+	}
+}

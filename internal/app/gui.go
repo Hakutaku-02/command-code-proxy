@@ -146,9 +146,16 @@ func Run() error {
 		bootWarnings = append(bootWarnings, msg)
 	}
 
-	cliVer := cc.DetectCLIVersion(cfg.CommandCodeVersion)
-	cfg.CommandCodeVersion = cliVer
-	client := cc.NewClient(cliVer)
+	detectedVer := cc.DetectCLIVersion(cfg.CommandCodeVersion)
+	if config.CompareSemver(detectedVer, cfg.CommandCodeVersion) > 0 {
+		cfg.CommandCodeVersion = detectedVer
+		if err := config.Save(cfgDir, cfg); err != nil {
+			msg := fmt.Sprintf("保存升级后的 CLI 版本配置失败: %v", err)
+			log.Print(msg)
+			bootWarnings = append(bootWarnings, msg)
+		}
+	}
+	client := cc.NewClient(cfg.CommandCodeVersion)
 
 	catalog, err := models.NewManager(cfgDir, client.HTTP, cc.DefaultBaseURL)
 	if err != nil {
@@ -201,6 +208,7 @@ func Run() error {
 	app.srv.SetStatsStore(statsStore)
 	app.srv.SetLogStore(logStore)
 	app.srv.SetOnChatComplete(app.onProxyChatComplete)
+	app.srv.SetOnVersionUpgrade(app.onProxyVersionUpgrade)
 	if statsStore != nil {
 		statsStore.SetOnChange(app.onStatsUpdate)
 	}
@@ -664,6 +672,30 @@ func (a *GatewayApp) onProxyChatComplete(status int) {
 		return
 	}
 	a.maybeRefreshAllQuotas("对话完成", false)
+}
+
+func (a *GatewayApp) onProxyVersionUpgrade(newVer string) {
+	norm, ok := config.NormalizeSemver(newVer)
+	if !ok {
+		return
+	}
+	a.mu.Lock()
+	if config.CompareSemver(norm, a.cfg.CommandCodeVersion) <= 0 {
+		a.mu.Unlock()
+		return
+	}
+	a.cfg.CommandCodeVersion = norm
+	cfg := a.cfg
+	dir := a.configDir
+	a.mu.Unlock()
+
+	if dir != "" {
+		if err := config.Save(dir, cfg); err != nil {
+			a.logSystem(logging.LevelWarn, "proxy.version", "自动适配 CLI 版本后保存配置失败", norm, err.Error())
+			return
+		}
+	}
+	a.logSystem(logging.LevelWarn, "proxy.version", "检测到上游要求升级 CLI 版本，已自动适配", norm, "")
 }
 
 func (a *GatewayApp) accountNeedsRefreshLocked(userID string, now time.Time, ttl time.Duration) bool {
