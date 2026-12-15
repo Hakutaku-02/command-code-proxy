@@ -10,11 +10,12 @@ import (
 )
 
 const (
-	AppName           = "cmdc-proxy"
-	DefaultListenHost = "127.0.0.1"
-	DefaultPort       = 11459
-	DefaultCCVersion  = "1.62.1"
-	configFileName    = "proxy_gui_config.json"
+	AppName               = "cmdc-proxy"
+	DefaultListenHost     = "127.0.0.1"
+	DefaultPort           = 11459
+	DefaultCCVersion      = "1.96.2"
+	MinSupportedCCVersion = "1.96.0"
+	configFileName        = "proxy_gui_config.json"
 )
 
 // BuildFlavour 标识程序打包形态：默认为 "installed"（安装版），
@@ -41,7 +42,7 @@ func Default() Config {
 	}
 }
 
-// Normalize 校验并补齐空字段，保证配置始终处于可用范围。
+// Normalize 校验并补齐空字段，保证配置始终处于可用范围，并将低于最低要求的旧 CLI 版本自动升至默认版本。
 func (c *Config) Normalize() {
 	if c.ListenHost == "" {
 		c.ListenHost = DefaultListenHost
@@ -49,9 +50,54 @@ func (c *Config) Normalize() {
 	if c.Port <= 0 || c.Port > 65535 {
 		c.Port = DefaultPort
 	}
-	if c.CommandCodeVersion == "" {
+	if strings.TrimSpace(c.CommandCodeVersion) == "" || isVersionBelow(c.CommandCodeVersion, MinSupportedCCVersion) {
 		c.CommandCodeVersion = DefaultCCVersion
+	} else {
+		c.CommandCodeVersion = strings.TrimSpace(c.CommandCodeVersion)
 	}
+}
+
+func isVersionBelow(ver, minVer string) bool {
+	a, okA := parseSemverTriplet(ver)
+	b, okB := parseSemverTriplet(minVer)
+	if !okA || !okB {
+		return true
+	}
+	for i := 0; i < 3; i++ {
+		if a[i] != b[i] {
+			return a[i] < b[i]
+		}
+	}
+	return false
+}
+
+func parseSemverTriplet(v string) ([3]int, bool) {
+	var out [3]int
+	v = strings.TrimPrefix(strings.TrimSpace(v), "v")
+	if v == "" {
+		return out, false
+	}
+	if idx := strings.IndexAny(v, "-+"); idx >= 0 {
+		v = v[:idx]
+	}
+	parts := strings.Split(v, ".")
+	if len(parts) < 2 || len(parts) > 3 {
+		return out, false
+	}
+	for i := 0; i < len(parts); i++ {
+		n := 0
+		if parts[i] == "" {
+			return out, false
+		}
+		for _, ch := range parts[i] {
+			if ch < '0' || ch > '9' {
+				return out, false
+			}
+			n = n*10 + int(ch-'0')
+		}
+		out[i] = n
+	}
+	return out, true
 }
 
 // ResolveDir 返回配置根目录，优先读取 CMDC_PAK_CONFIG_DIR（方便测试隔离），

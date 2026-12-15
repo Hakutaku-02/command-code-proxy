@@ -843,9 +843,9 @@ func TestRefreshAllQuotasLoadsNonActiveAccountsToo(t *testing.T) {
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		auth := r.Header.Get("Authorization")
 		switch r.URL.Path {
-		case "/alpha/whoami":
+		case "/v1/whoami":
 			_ = json.NewEncoder(w).Encode(map[string]any{"user_id": auth})
-		case "/alpha/billing/credits":
+		case "/v1/billing/credits":
 			credits := 5.0
 			if auth == "Bearer sk-second" {
 				credits = 1.25
@@ -856,7 +856,7 @@ func TestRefreshAllQuotasLoadsNonActiveAccountsToo(t *testing.T) {
 					"monthlyCredits": credits,
 				},
 			})
-		case "/alpha/billing/subscriptions":
+		case "/v1/billing/subscriptions":
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"data": map[string]any{"planId": "individual-go-v1", "status": "active"},
 			})
@@ -982,7 +982,7 @@ func TestQuotaRefreshThrottlingForcedOn429AndBatchLogging(t *testing.T) {
 	var mu sync.Mutex
 
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/alpha/billing/credits" {
+		if r.URL.Path == "/v1/billing/credits" {
 			hitCount.Add(1)
 		}
 		if failNext.Load() {
@@ -992,9 +992,9 @@ func TestQuotaRefreshThrottlingForcedOn429AndBatchLogging(t *testing.T) {
 		}
 		auth := r.Header.Get("Authorization")
 		switch r.URL.Path {
-		case "/alpha/whoami":
+		case "/v1/whoami":
 			_ = json.NewEncoder(w).Encode(map[string]any{"user_id": auth})
-		case "/alpha/billing/credits":
+		case "/v1/billing/credits":
 			mu.Lock()
 			c := creditsActive
 			if auth == "Bearer sk-second" {
@@ -1014,7 +1014,7 @@ func TestQuotaRefreshThrottlingForcedOn429AndBatchLogging(t *testing.T) {
 					"fiveHour": fiveHour,
 				},
 			})
-		case "/alpha/billing/subscriptions":
+		case "/v1/billing/subscriptions":
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"data": map[string]any{"planId": "individual-go-v1", "status": "active"},
 			})

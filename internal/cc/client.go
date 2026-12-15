@@ -10,7 +10,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -19,14 +21,19 @@ import (
 )
 
 const (
-	DefaultBaseURL   = "https://api.commandcode.ai"
-	DefaultWebURL    = "https://commandcode.ai"
-	DefaultCLIVer    = "1.62.1"
-	FallbackCLIVer   = "1.58.1"
-	generateEndpoint = "/alpha/generate"
+	DefaultBaseURL               = "https://api.commandcode.ai"
+	DefaultWebURL                = "https://commandcode.ai"
+	DefaultCLIVer                = "1.96.2"
+	FallbackCLIVer               = "1.96.2"
+	MinSupportedCLIVer           = "1.96.0"
+	cliSurface                   = "cli"
+	generateEndpoint             = "/v1/generate"
+	whoamiEndpoint               = "/v1/whoami"
+	billingCreditsEndpoint       = "/v1/billing/credits"
+	billingSubscriptionsEndpoint = "/v1/billing/subscriptions"
 )
 
-// RequestMeta 保存转发到 /alpha/generate 所需的上下文请求头参数。
+// RequestMeta 保存转发到 /v1/generate 所需的上下文请求头参数。
 type RequestMeta struct {
 	Cwd        string
 	SessionID  string
@@ -78,11 +85,31 @@ func NewClient(cliVersion string) *Client {
 	}
 }
 
-// DetectCLIVersion 按 0.8.5 逻辑从本机已安装的 command-code npm 包读取版本号。
+// DetectCLIVersion 从本机已安装的 command-code npm 包读取版本号；若未找到或低于最低支持版本则返回有效兜底版本。
 func DetectCLIVersion(fallback string) string {
-	if fallback == "" {
-		fallback = FallbackCLIVer
+	fallback = strings.TrimSpace(fallback)
+	if fallback == "" || isVersionBelow(fallback, MinSupportedCLIVer) {
+		fallback = DefaultCLIVer
 	}
+	for _, p := range cliPackageCandidates() {
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		var pkg struct {
+			Version string `json:"version"`
+		}
+		if json.Unmarshal(raw, &pkg) == nil {
+			ver := strings.TrimSpace(pkg.Version)
+			if ver != "" && !isVersionBelow(ver, MinSupportedCLIVer) {
+				return ver
+			}
+		}
+	}
+	return fallback
+}
+
+func cliPackageCandidates() []string {
 	home, _ := os.UserHomeDir()
 	appData := os.Getenv("APPDATA")
 	candidates := []string{
@@ -92,22 +119,40 @@ func DetectCLIVersion(fallback string) string {
 	if appData != "" {
 		candidates = append(candidates, filepath.Join(appData, "npm", "node_modules", "command-code", "package.json"))
 	}
-	for _, p := range candidates {
-		raw, err := os.ReadFile(p)
-		if err != nil {
-			continue
-		}
-		var pkg struct {
-			Version string `json:"version"`
-		}
-		if json.Unmarshal(raw, &pkg) == nil && strings.TrimSpace(pkg.Version) != "" {
-			return strings.TrimSpace(pkg.Version)
+	for _, envKey := range []string{"NPM_CONFIG_PREFIX", "npm_config_prefix"} {
+		if prefix := strings.TrimSpace(os.Getenv(envKey)); prefix != "" {
+			candidates = append(candidates,
+				filepath.Join(prefix, "node_modules", "command-code", "package.json"),
+				filepath.Join(prefix, "lib", "node_modules", "command-code", "package.json"),
+			)
 		}
 	}
-	return fallback
+	for _, bin := range []string{"command-code", "cmdc"} {
+		if exe, err := exec.LookPath(bin); err == nil && exe != "" {
+			if resolved, err := filepath.EvalSymlinks(exe); err == nil && resolved != "" {
+				exe = resolved
+			}
+			dir := filepath.Dir(exe)
+			candidates = append(candidates,
+				filepath.Join(dir, "node_modules", "command-code", "package.json"),
+				filepath.Join(dir, "..", "lib", "node_modules", "command-code", "package.json"),
+				filepath.Join(dir, "..", "node_modules", "command-code", "package.json"),
+			)
+		}
+	}
+	seen := make(map[string]bool, len(candidates))
+	out := make([]string, 0, len(candidates))
+	for _, p := range candidates {
+		clean := filepath.Clean(p)
+		if !seen[clean] {
+			seen[clean] = true
+			out = append(out, clean)
+		}
+	}
+	return out
 }
 
-// Generate 向 /alpha/generate 发送翻译后的请求，返回原始 *http.Response 供调用方流式/非流式读取。
+// Generate 向 /v1/generate 发送翻译后的请求，返回原始 *http.Response 供调用方流式/非流式读取。
 func (c *Client) Generate(ctx context.Context, apiKey string, payload any, meta RequestMeta) (*http.Response, error) {
 	body, err := json.Marshal(payload)
 	if err != nil {
@@ -121,9 +166,12 @@ func (c *Client) Generate(ctx context.Context, apiKey string, payload any, meta 
 	if err != nil {
 		return nil, err
 	}
-	ver := meta.CLIVersion
-	if ver == "" {
+	ver := strings.TrimSpace(meta.CLIVersion)
+	if ver == "" || isVersionBelow(ver, MinSupportedCLIVer) {
 		ver = c.cliVersion()
+		if ver == "" || isVersionBelow(ver, MinSupportedCLIVer) {
+			ver = DefaultCLIVer
+		}
 	}
 	slug := "workspace"
 	if meta.Cwd != "" {
@@ -131,18 +179,18 @@ func (c *Client) Generate(ctx context.Context, apiKey string, payload any, meta 
 			slug = b
 		}
 	}
-	sess := meta.SessionID
+	sess := strings.TrimSpace(meta.SessionID)
 	if sess == "" {
-		sess = randomHex(16)
+		sess = NewUUIDv4()
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", "cli")
 	req.Header.Set("Authorization", "Bearer "+apiKey)
 	req.Header.Set("x-command-code-version", ver)
 	req.Header.Set("x-cli-environment", "production")
+	req.Header.Set("x-cli-surface", cliSurface)
 	req.Header.Set("x-project-slug", slug)
 	req.Header.Set("x-taste-learning", "false")
-	req.Header.Set("x-co-flag", "false")
 	req.Header.Set("x-session-id", sess)
 	req.Header.Set("traceparent", fmt.Sprintf("00-%s-%s-01", randomHex(16), randomHex(8)))
 
@@ -224,7 +272,7 @@ func ResolvePlan(planID string) (string, float64) {
 	return trimmed, 10.0
 }
 
-// FetchQuota 并发查询 /alpha/whoami?limits=1、/alpha/billing/credits、/alpha/billing/subscriptions。
+// FetchQuota 查询 /v1/whoami?limits=1，并携带 orgId 并发查询 /v1/billing/credits 与 /v1/billing/subscriptions。
 func (c *Client) FetchQuota(ctx context.Context, apiKey string) QuotaInfo {
 	info := QuotaInfo{UpdatedAt: time.Now()}
 	if apiKey == "" {
@@ -235,6 +283,9 @@ func (c *Client) FetchQuota(ctx context.Context, apiKey string) QuotaInfo {
 	defer cancel()
 
 	ver := c.cliVersion()
+	if ver == "" || isVersionBelow(ver, MinSupportedCLIVer) {
+		ver = DefaultCLIVer
+	}
 
 	type res struct {
 		data map[string]any
@@ -255,6 +306,7 @@ func (c *Client) FetchQuota(ctx context.Context, apiKey string) QuotaInfo {
 		req.Header.Set("Accept", "application/json")
 		req.Header.Set("x-command-code-version", ver)
 		req.Header.Set("x-cli-environment", "production")
+		req.Header.Set("x-cli-surface", cliSurface)
 		httpCli := c.HTTP
 		if httpCli == nil {
 			httpCli = http.DefaultClient
@@ -266,22 +318,30 @@ func (c *Client) FetchQuota(ctx context.Context, apiKey string) QuotaInfo {
 		defer resp.Body.Close()
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
 		if resp.StatusCode >= 400 {
-			return res{code: resp.StatusCode, err: fmt.Errorf("HTTP %d", resp.StatusCode)}
+			_, _, msg := ParseUpstreamError(resp.StatusCode, body)
+			return res{code: resp.StatusCode, err: fmt.Errorf("HTTP %d: %s", resp.StatusCode, msg)}
 		}
 		var m map[string]any
 		_ = json.Unmarshal(body, &m)
 		return res{data: m, code: resp.StatusCode}
 	}
 
-	whoCh := make(chan res, 1)
+	who := get(whoamiEndpoint + "?limits=1")
+	var orgID string
+	if who.data != nil {
+		orgID = pickString(who.data, "org.id", "orgId", "org_id")
+	}
+	orgQuery := ""
+	if orgID != "" {
+		orgQuery = "?orgId=" + url.QueryEscape(orgID)
+	}
+
 	credCh := make(chan res, 1)
 	subCh := make(chan res, 1)
+	go func() { credCh <- get(billingCreditsEndpoint + orgQuery) }()
+	go func() { subCh <- get(billingSubscriptionsEndpoint + orgQuery) }()
 
-	go func() { whoCh <- get("/alpha/whoami?limits=1") }()
-	go func() { credCh <- get("/alpha/billing/credits") }()
-	go func() { subCh <- get("/alpha/billing/subscriptions") }()
-
-	who, cred, sub := <-whoCh, <-credCh, <-subCh
+	cred, sub := <-credCh, <-subCh
 	if who.err != nil && cred.err != nil && sub.err != nil {
 		info.Error = fmt.Sprintf("查询失败: %v", who.err)
 		return info
@@ -454,6 +514,107 @@ func randomHex(numBytes int) string {
 	b := make([]byte, numBytes)
 	_, _ = rand.Read(b)
 	return hex.EncodeToString(b)
+}
+
+// NewUUIDv4 生成标准 RFC 4122 v4 UUID 字符串，用于 x-session-id 与顶层 threadId。
+func NewUUIDv4() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+}
+
+// IsUUID 校验字符串是否符合标准 8-4-4-4-12 UUID 格式（大小写十六进制均接受）。
+func IsUUID(s string) bool {
+	s = strings.TrimSpace(s)
+	if len(s) != 36 {
+		return false
+	}
+	for i := 0; i < 36; i++ {
+		ch := s[i]
+		if i == 8 || i == 13 || i == 18 || i == 23 {
+			if ch != '-' {
+				return false
+			}
+			continue
+		}
+		if !((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+// ParseUpstreamError 从 Command Code 上游错误响应体中提取错误码、最低版本要求与可读提示。
+func ParseUpstreamError(status int, body []byte) (code string, minVersion string, message string) {
+	raw := strings.TrimSpace(string(body))
+	if raw == "" {
+		return "", "", fmt.Sprintf("HTTP %d", status)
+	}
+	var obj map[string]any
+	if json.Unmarshal(body, &obj) != nil || obj == nil {
+		return "", "", raw
+	}
+	if errObj, ok := obj["error"].(map[string]any); ok {
+		code = pickString(errObj, "code", "type")
+		minVersion = pickString(errObj, "minVersion", "min_version")
+		message = pickString(errObj, "message", "error")
+	} else {
+		code = pickString(obj, "code", "type")
+		minVersion = pickString(obj, "minVersion", "min_version")
+		message = pickString(obj, "message", "error")
+	}
+	if message == "" {
+		message = raw
+	}
+	if minVersion != "" && !strings.Contains(message, minVersion) {
+		message = fmt.Sprintf("%s (minVersion: %s)", message, minVersion)
+	}
+	return code, minVersion, message
+}
+
+func isVersionBelow(ver, minVer string) bool {
+	a, okA := parseSemverTriplet(ver)
+	b, okB := parseSemverTriplet(minVer)
+	if !okA || !okB {
+		return true
+	}
+	for i := 0; i < 3; i++ {
+		if a[i] != b[i] {
+			return a[i] < b[i]
+		}
+	}
+	return false
+}
+
+func parseSemverTriplet(v string) ([3]int, bool) {
+	var out [3]int
+	v = strings.TrimPrefix(strings.TrimSpace(v), "v")
+	if v == "" {
+		return out, false
+	}
+	if idx := strings.IndexAny(v, "-+"); idx >= 0 {
+		v = v[:idx]
+	}
+	parts := strings.Split(v, ".")
+	if len(parts) < 2 || len(parts) > 3 {
+		return out, false
+	}
+	for i := 0; i < len(parts); i++ {
+		n := 0
+		if parts[i] == "" {
+			return out, false
+		}
+		for _, ch := range parts[i] {
+			if ch < '0' || ch > '9' {
+				return out, false
+			}
+			n = n*10 + int(ch-'0')
+		}
+		out[i] = n
+	}
+	return out, true
 }
 
 func clamp01(v float64) float64 {

@@ -405,9 +405,16 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 
 	cfg := s.currentConfig()
+	sessionID := firstHeaderOrQuery(r, "x-session-id", "session_id")
+	if sessionID == "" {
+		sessionID = cc.NewUUIDv4()
+	}
+	if cc.IsUUID(sessionID) && nreq.Payload != nil {
+		nreq.Payload["threadId"] = sessionID
+	}
 	meta := cc.RequestMeta{
 		Cwd:        nreq.WorkingDir,
-		SessionID:  firstHeaderOrQuery(r, "x-session-id", "session_id"),
+		SessionID:  sessionID,
 		CLIVersion: cfg.CommandCodeVersion,
 	}
 	resp, err := s.client.Generate(r.Context(), acc.APIKey, nreq.Payload, meta)
@@ -430,9 +437,13 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 
 	if resp.StatusCode >= 400 {
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
-		msg := strings.TrimSpace(string(errBody))
+		errCode, _, msg := cc.ParseUpstreamError(resp.StatusCode, errBody)
 		if msg == "" {
 			msg = resp.Status
+		}
+		errType := "upstream_error"
+		if errCode != "" {
+			errType = errCode
 		}
 		s.recordChatResult(start, logging.RequestInfo{
 			Method:       r.Method,
@@ -445,7 +456,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			Stage:        "upstream",
 			RequestBytes: reqBytes,
 		}, msg, nreq.WorkingDir, nreq.Stream, 0)
-		writeErrorJSON(w, resp.StatusCode, "upstream_error", msg)
+		writeErrorJSON(w, resp.StatusCode, errType, msg)
 		s.notifyChatComplete(resp.StatusCode)
 		return
 	}

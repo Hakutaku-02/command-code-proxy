@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -131,15 +133,22 @@ func TestOAuthCallbackFormPOSTAnd303Redirect(t *testing.T) {
 func TestFetchQuotaAndGenerateHeaders(t *testing.T) {
 	var seenHeaders http.Header
 	var seenPath string
+	var seenCreditsOrgID string
+	var seenSubsOrgID string
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/alpha/generate":
+		case "/v1/generate":
 			seenPath = r.URL.Path
 			seenHeaders = r.Header.Clone()
 			_, _ = io.WriteString(w, "{\"type\":\"text-delta\",\"text\":\"ok\"}\n{\"type\":\"finish\",\"finishReason\":\"stop\"}\n")
-		case "/alpha/whoami":
-			_ = json.NewEncoder(w).Encode(map[string]any{"user_id": "u1", "email": "u1@example.com"})
-		case "/alpha/billing/credits":
+		case "/v1/whoami":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"user_id": "u1",
+				"email":   "u1@example.com",
+				"org":     map[string]any{"id": "org_123"},
+			})
+		case "/v1/billing/credits":
+			seenCreditsOrgID = r.URL.Query().Get("orgId")
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"credits": map[string]any{
 					"planId":         "individual-go-v1",
@@ -161,7 +170,8 @@ func TestFetchQuotaAndGenerateHeaders(t *testing.T) {
 					},
 				},
 			})
-		case "/alpha/billing/subscriptions":
+		case "/v1/billing/subscriptions":
+			seenSubsOrgID = r.URL.Query().Get("orgId")
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"data": map[string]any{
 					"planId":           "individual-go-v1",
@@ -175,7 +185,7 @@ func TestFetchQuotaAndGenerateHeaders(t *testing.T) {
 	}))
 	defer ts.Close()
 
-	cli := NewClient("1.62.1")
+	cli := NewClient("1.96.2")
 	cli.BaseURL = ts.URL
 
 	resp, err := cli.Generate(context.Background(), "cc_secret", map[string]any{"model": "deepseek/deepseek-v4.1-flash"}, RequestMeta{
@@ -187,11 +197,17 @@ func TestFetchQuotaAndGenerateHeaders(t *testing.T) {
 	}
 	resp.Body.Close()
 
-	if seenPath != "/alpha/generate" {
+	if seenPath != "/v1/generate" {
 		t.Fatalf("unexpected path: %s", seenPath)
 	}
 	if got := seenHeaders.Get("Authorization"); got != "Bearer cc_secret" {
 		t.Fatalf("unexpected auth header: %q", got)
+	}
+	if got := seenHeaders.Get("x-command-code-version"); got != "1.96.2" {
+		t.Fatalf("unexpected x-command-code-version: %q", got)
+	}
+	if got := seenHeaders.Get("x-cli-surface"); got != "cli" {
+		t.Fatalf("unexpected x-cli-surface: %q", got)
 	}
 	if got := seenHeaders.Get("x-project-slug"); got != "my-proj" {
 		t.Fatalf("unexpected project slug: %q", got)
@@ -199,14 +215,17 @@ func TestFetchQuotaAndGenerateHeaders(t *testing.T) {
 	if got := seenHeaders.Get("x-taste-learning"); got != "false" {
 		t.Fatalf("unexpected x-taste-learning: %q", got)
 	}
-	if got := seenHeaders.Get("x-co-flag"); got != "false" {
-		t.Fatalf("unexpected x-co-flag: %q", got)
+	if got := seenHeaders.Get("x-co-flag"); got != "" {
+		t.Fatalf("did not expect obsolete x-co-flag header, got %q", got)
 	}
 	if got := seenHeaders.Get("traceparent"); !strings.HasPrefix(got, "00-") {
 		t.Fatalf("missing traceparent: %q", got)
 	}
 
 	q := cli.FetchQuota(context.Background(), "cc_secret")
+	if seenCreditsOrgID != "org_123" || seenSubsOrgID != "org_123" {
+		t.Fatalf("expected orgId=org_123 on billing endpoints, got credits=%q subs=%q", seenCreditsOrgID, seenSubsOrgID)
+	}
 	if q.Error != "" || q.PlanID != "individual-go-v1" || q.Plan != "Go-v1 订阅" || q.MonthlyCap != 10 {
 		t.Fatalf("unexpected plan/cap in quota result: %+v", q)
 	}
@@ -216,5 +235,37 @@ func TestFetchQuotaAndGenerateHeaders(t *testing.T) {
 	}
 	if q.MonthlyRatio < 0.06 || q.MonthlyRatio > 0.07 || q.FiveHourRatio < 0.98 || q.WeeklyRatio < 0.94 {
 		t.Fatalf("unexpected quota ratios: %+v", q)
+	}
+}
+
+func TestDetectCLIVersionAndUpgradeRequiredError(t *testing.T) {
+	prefix := t.TempDir()
+	pkgDir := filepath.Join(prefix, "node_modules", "command-code")
+	if err := os.MkdirAll(pkgDir, 0o755); err != nil {
+		t.Fatalf("mkdir pkgDir: %v", err)
+	}
+	t.Setenv("NPM_CONFIG_PREFIX", prefix)
+	t.Setenv("APPDATA", t.TempDir())
+	t.Setenv("PATH", "")
+
+	// 本机安装版本低于 1.96.0 时应自动回落到 DefaultCLIVer，不被降级。
+	if err := os.WriteFile(filepath.Join(pkgDir, "package.json"), []byte(`{"version":"1.93.4"}`), 0o600); err != nil {
+		t.Fatalf("write old pkg: %v", err)
+	}
+	if got := DetectCLIVersion("1.62.1"); got != DefaultCLIVer {
+		t.Fatalf("expected %s when local CLI < 1.96.0, got %q", DefaultCLIVer, got)
+	}
+
+	// 若本地 CLI 已升级至 >= 1.96.0，则优先采用本机版本。
+	if err := os.WriteFile(filepath.Join(pkgDir, "package.json"), []byte(`{"version":"1.96.5"}`), 0o600); err != nil {
+		t.Fatalf("write new pkg: %v", err)
+	}
+	if got := DetectCLIVersion("1.96.2"); got != "1.96.5" {
+		t.Fatalf("expected 1.96.5 from NPM_CONFIG_PREFIX, got %q", got)
+	}
+
+	code, minVer, msg := ParseUpstreamError(http.StatusForbidden, []byte(`{"success":false,"error":{"code":"upgrade_required","status":403,"minVersion":"1.96.0","message":"This version of Command Code is no longer supported."}}`))
+	if code != "upgrade_required" || minVer != "1.96.0" || !strings.Contains(msg, "1.96.0") {
+		t.Fatalf("unexpected parsed upgrade_required error: code=%q min=%q msg=%q", code, minVer, msg)
 	}
 }

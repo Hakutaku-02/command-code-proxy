@@ -92,3 +92,25 @@ func TestDefaultConfigAutoStartProxyDisabled(t *testing.T) {
 		t.Fatalf("expected Load() default AutoStartProxy to be false, got true")
 	}
 }
+
+func TestNormalizeUpgradesLegacyCLIVersion(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"", DefaultCCVersion},
+		{"1.62.1", DefaultCCVersion},
+		{"1.58.1", DefaultCCVersion},
+		{"1.95.9", DefaultCCVersion},
+		{"1.96.0", "1.96.0"},
+		{"1.96.2", "1.96.2"},
+		{"1.97.0", "1.97.0"},
+	}
+	for _, tc := range cases {
+		cfg := Config{CommandCodeVersion: tc.in}
+		cfg.Normalize()
+		if cfg.CommandCodeVersion != tc.want {
+			t.Fatalf("Normalize(%q) = %q, want %q", tc.in, cfg.CommandCodeVersion, tc.want)
+		}
+	}
+}

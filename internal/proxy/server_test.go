@@ -37,7 +37,7 @@ func setupTestServer(t *testing.T, upstream http.HandlerFunc) (*Server, *models.
 		t.Fatalf("models.NewManager: %v", err)
 	}
 
-	cli := cc.NewClient("1.62.1")
+	cli := cc.NewClient("1.96.2")
 	cli.BaseURL = up.URL
 	srv := NewServer(store, cli, mgr, config.Default(), nil)
 	gw := httptest.NewServer(srv.Handler())
@@ -51,11 +51,13 @@ func setupTestServer(t *testing.T, upstream http.HandlerFunc) (*Server, *models.
 func TestChatCompletionsAllowedAndModelMapping(t *testing.T) {
 	var seenModels []string
 	var lastPayload map[string]any
+	var lastSessionHeader string
 	srv, mgr, gw, cleanup := setupTestServer(t, func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/alpha/generate" {
+		if r.URL.Path != "/v1/generate" {
 			http.NotFound(w, r)
 			return
 		}
+		lastSessionHeader = r.Header.Get("x-session-id")
 		var body map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		lastPayload = body
@@ -110,9 +112,12 @@ func TestChatCompletionsAllowedAndModelMapping(t *testing.T) {
 		t.Fatalf("unexpected upstream models: %v", seenModels)
 	}
 
-	// 校验 /alpha/generate 必需的顶层与 config/params 字段
-	if mem, ok := lastPayload["memory"].(string); !ok || mem != "" {
-		t.Fatalf("expected empty string memory, got %#v", lastPayload["memory"])
+	// 校验 /v1/generate 必需的顶层与 config/params 字段
+	if mem, exists := lastPayload["memory"]; !exists || mem != nil {
+		t.Fatalf("expected nil memory, got %#v (exists=%v)", lastPayload["memory"], exists)
+	}
+	if tid, _ := lastPayload["threadId"].(string); !cc.IsUUID(tid) || tid != lastSessionHeader {
+		t.Fatalf("expected valid UUID threadId matching x-session-id=%q, got %#v", lastSessionHeader, lastPayload["threadId"])
 	}
 	if pm, _ := lastPayload["permissionMode"].(string); pm != "standard" {
 		t.Fatalf("expected permissionMode=standard, got %#v", lastPayload["permissionMode"])
@@ -232,7 +237,7 @@ func TestWorkingDirExtractionAndToolCallFinishReason(t *testing.T) {
 	streamToolUpstream := false
 
 	_, _, gw, cleanup := setupTestServer(t, func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/alpha/generate" {
+		if r.URL.Path != "/v1/generate" {
 			http.NotFound(w, r)
 			return
 		}
@@ -356,7 +361,7 @@ func TestWorkingDirExtractionAndToolCallFinishReason(t *testing.T) {
 
 func TestStatsStoreRecordsGatewayRequests(t *testing.T) {
 	srv, _, gw, cleanup := setupTestServer(t, func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/alpha/generate" {
+		if r.URL.Path != "/v1/generate" {
 			http.NotFound(w, r)
 			return
 		}
@@ -693,9 +698,9 @@ func TestUpdateConfigConcurrentWithRequestsNoRace(t *testing.T) {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
-			cfg := config.Config{CommandCodeVersion: "1.62.2"}
+			cfg := config.Config{CommandCodeVersion: "1.96.2"}
 			if idx%2 == 0 {
-				cfg.CommandCodeVersion = "1.63.0"
+				cfg.CommandCodeVersion = "1.97.0"
 			}
 			srv.UpdateConfig(cfg)
 		}(i)
@@ -757,5 +762,35 @@ func TestServerSetOnChatCompleteReportsStatus(t *testing.T) {
 	defer mu.Unlock()
 	if len(statuses) != 2 || statuses[0] != http.StatusOK || statuses[1] != http.StatusTooManyRequests {
 		t.Fatalf("unexpected onChatComplete statuses: %v", statuses)
+	}
+}
+
+func TestUpstream403UpgradeRequiredFormatting(t *testing.T) {
+	_, _, gw, cleanup := setupTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = io.WriteString(w, `{"success":false,"error":{"code":"upgrade_required","status":403,"minVersion":"1.96.0","message":"This version of Command Code is no longer supported."}}`)
+	})
+	defer cleanup()
+
+	resp, err := http.Post(gw.URL+"/v1/chat/completions", "application/json",
+		strings.NewReader(`{"model":"deepseek/deepseek-v4.1-flash","stream":false,"messages":[{"role":"user","content":"hi"}]}`))
+	if err != nil {
+		t.Fatalf("POST 403: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403, got %d", resp.StatusCode)
+	}
+	var out struct {
+		Error struct {
+			Type    string `json:"type"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		t.Fatalf("decode error json: %v", err)
+	}
+	if out.Error.Type != "upgrade_required" || !strings.Contains(out.Error.Message, "1.96.0") {
+		t.Fatalf("unexpected formatted 403 error: %+v", out.Error)
 	}
 }

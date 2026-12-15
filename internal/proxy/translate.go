@@ -15,7 +15,7 @@ import (
 // ErrModelNotAllowed 表示客户端请求的模型未出现在网关放行配置中。
 var ErrModelNotAllowed = errors.New("请求的模型未在网关放行列表中")
 
-// UpstreamUsage 表示 Command Code /alpha/generate 返回的 token 计数。
+// UpstreamUsage 表示 Command Code /v1/generate 返回的 token 计数。
 type UpstreamUsage struct {
 	InputTokens     int64
 	OutputTokens    int64
@@ -278,7 +278,7 @@ func appendSystemPrompt(cur, next string) string {
 	return cur + "\n\n" + next
 }
 
-// BuildFromChatCompletions 校验客户端请求的模型是否放行，并将其转为 CC /alpha/generate 期望的封包格式。
+// BuildFromChatCompletions 校验客户端请求的模型是否放行，并将其转为 CC /v1/generate 期望的封包格式。
 func BuildFromChatCompletions(body []byte, cwd string, resolveModel func(string) (string, bool)) (NormalizedRequest, error) {
 	var raw map[string]any
 	if err := json.Unmarshal(body, &raw); err != nil {
@@ -428,7 +428,7 @@ func BuildFromChatCompletions(body []byte, cwd string, resolveModel func(string)
 	workingDir := resolveWorkingDir(cwd, append([]string{sysPrompt}, userTexts...)...)
 	payload := map[string]any{
 		"config":         baseCCConfig(workingDir),
-		"memory":         "",
+		"memory":         nil,
 		"taste":          nil,
 		"skills":         nil,
 		"permissionMode": "standard",
@@ -437,7 +437,7 @@ func BuildFromChatCompletions(body []byte, cwd string, resolveModel func(string)
 	return NormalizedRequest{Model: canonicalID, Stream: stream, WorkingDir: workingDir, Payload: payload}, nil
 }
 
-// ParseNDJSONStream 逐行解析 CC /alpha/generate 返回的 NDJSON（也兼容带 data: 前缀的 SSE 行）。
+// ParseNDJSONStream 逐行解析 CC /v1/generate 返回的 NDJSON（也兼容带 data: 前缀的 SSE 行）。
 func ParseNDJSONStream(r io.Reader, onEvent func(UpstreamEvent) error) error {
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
