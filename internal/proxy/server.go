@@ -50,9 +50,10 @@ type Server struct {
 	ln           net.Listener
 	running      bool
 	stats        Stats
-	maxBodyBytes int64
-	onUpdate     func()
-	onChatDone   func(status int)
+	maxBodyBytes     int64
+	onUpdate         func()
+	onChatDone       func(status int)
+	onVersionUpgrade func(newVersion string)
 }
 
 // SetStatsStore 绑定持久化统计存储，用于记录经过网关的每次 AI 请求。
@@ -73,6 +74,13 @@ func (s *Server) SetLogStore(ls *logging.Store) {
 func (s *Server) SetOnChatComplete(fn func(status int)) {
 	s.mu.Lock()
 	s.onChatDone = fn
+	s.mu.Unlock()
+}
+
+// SetOnVersionUpgrade 绑定上游要求升级 CLI 版本并自动适配后的回调，供上层持久化配置与记日志。
+func (s *Server) SetOnVersionUpgrade(fn func(newVersion string)) {
+	s.mu.Lock()
+	s.onVersionUpgrade = fn
 	s.mu.Unlock()
 }
 
@@ -417,7 +425,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		SessionID:  sessionID,
 		CLIVersion: cfg.CommandCodeVersion,
 	}
-	resp, err := s.client.Generate(r.Context(), acc.APIKey, nreq.Payload, meta)
+	resp, errBody, err := s.callUpstreamWithUpgradeRetry(r.Context(), acc.APIKey, nreq.Payload, meta)
 	if err != nil {
 		s.recordChatResult(start, logging.RequestInfo{
 			Method:       r.Method,
@@ -433,10 +441,8 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		writeErrorJSON(w, http.StatusBadGateway, "upstream_error", "上游请求失败: "+err.Error())
 		return
 	}
-	defer resp.Body.Close()
 
 	if resp.StatusCode >= 400 {
-		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
 		errCode, _, msg := cc.ParseUpstreamError(resp.StatusCode, errBody)
 		if msg == "" {
 			msg = resp.Status
@@ -460,6 +466,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		s.notifyChatComplete(resp.StatusCode)
 		return
 	}
+	defer resp.Body.Close()
 
 	var usage UpstreamUsage
 	var toolCalls int
@@ -507,6 +514,70 @@ func firstHeaderOrQuery(r *http.Request, headerKey, queryKey string) string {
 		return v
 	}
 	return strings.TrimSpace(r.URL.Query().Get(queryKey))
+}
+
+// callUpstreamWithUpgradeRetry 转发生成请求；若上游返回 403 upgrade_required 且给出更高的 minVersion，
+// 则自动抬升客户端请求版本并重放一次，避免因上游提高最低版本要求而中断服务。
+func (s *Server) callUpstreamWithUpgradeRetry(ctx context.Context, apiKey string, payload any, meta cc.RequestMeta) (*http.Response, []byte, error) {
+	resp, err := s.client.Generate(ctx, apiKey, payload, meta)
+	if err != nil {
+		return nil, nil, err
+	}
+	if resp.StatusCode < 400 {
+		return resp, nil, nil
+	}
+	errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+	resp.Body.Close()
+
+	if resp.StatusCode != http.StatusForbidden {
+		return resp, errBody, nil
+	}
+	errCode, minVerRaw, _ := cc.ParseUpstreamError(resp.StatusCode, errBody)
+	if !strings.EqualFold(strings.TrimSpace(errCode), "upgrade_required") {
+		return resp, errBody, nil
+	}
+	minVer, ok := config.NormalizeSemver(minVerRaw)
+	if !ok {
+		return resp, errBody, nil
+	}
+	targetVer := s.bumpCLIVersion(minVer)
+	if config.CompareSemver(targetVer, meta.CLIVersion) <= 0 {
+		return resp, errBody, nil
+	}
+	meta.CLIVersion = targetVer
+	retryResp, retryErr := s.client.Generate(ctx, apiKey, payload, meta)
+	if retryErr != nil {
+		return nil, nil, retryErr
+	}
+	if retryResp.StatusCode < 400 {
+		return retryResp, nil, nil
+	}
+	retryBody, _ := io.ReadAll(io.LimitReader(retryResp.Body, 64*1024))
+	retryResp.Body.Close()
+	return retryResp, retryBody, nil
+}
+
+func (s *Server) bumpCLIVersion(minVer string) string {
+	s.mu.Lock()
+	updated := false
+	if config.CompareSemver(minVer, s.cfg.CommandCodeVersion) > 0 {
+		s.cfg.CommandCodeVersion = minVer
+		updated = true
+	}
+	targetVer := s.cfg.CommandCodeVersion
+	cli := s.client
+	cb := s.onVersionUpgrade
+	s.mu.Unlock()
+
+	if updated {
+		if cli != nil {
+			cli.SetCLIVersion(targetVer)
+		}
+		if cb != nil {
+			cb(targetVer)
+		}
+	}
+	return targetVer
 }
 
 func (s *Server) relayChatBuffered(w http.ResponseWriter, body io.Reader, model string) (UpstreamUsage, int, string) {

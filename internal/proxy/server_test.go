@@ -794,3 +794,83 @@ func TestUpstream403UpgradeRequiredFormatting(t *testing.T) {
 		t.Fatalf("unexpected formatted 403 error: %+v", out.Error)
 	}
 }
+
+func TestUpgradeRequiredAutoBumpAndRetry(t *testing.T) {
+	var seenVersions []string
+	var mu sync.Mutex
+	srv, _, gw, cleanup := setupTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		ver := r.Header.Get("x-command-code-version")
+		mu.Lock()
+		seenVersions = append(seenVersions, ver)
+		mu.Unlock()
+		if config.CompareSemver(ver, "1.98.0") < 0 {
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = io.WriteString(w, `{"success":false,"error":{"code":"upgrade_required","status":403,"message":"Upgrade required","minVersion":"1.98.0"}}`)
+			return
+		}
+		_, _ = io.WriteString(w, "{\"type\":\"text-delta\",\"text\":\"upgraded-ok\"}\n{\"type\":\"finish\",\"finishReason\":\"stop\"}\n")
+	})
+	defer cleanup()
+
+	srv.UpdateConfig(config.Config{CommandCodeVersion: "1.96.2"})
+	var upgradedTo []string
+	srv.SetOnVersionUpgrade(func(v string) {
+		upgradedTo = append(upgradedTo, v)
+	})
+
+	// 1. 首次请求发送 1.96.2 触发 403 upgrade_required(minVersion=1.98.0)，应自动升级并重放成功。
+	resp, err := http.Post(gw.URL+"/v1/chat/completions", "application/json",
+		strings.NewReader(`{"model":"deepseek/deepseek-v4.1-flash","stream":false,"messages":[{"role":"user","content":"hi"}]}`))
+	if err != nil {
+		t.Fatalf("POST 1 failed: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "upgraded-ok") {
+		t.Fatalf("expected 200 upgraded-ok after auto retry, got status=%d body=%s", resp.StatusCode, string(body))
+	}
+	if len(upgradedTo) != 1 || upgradedTo[0] != "1.98.0" {
+		t.Fatalf("expected SetOnVersionUpgrade(['1.98.0']), got %v", upgradedTo)
+	}
+
+	// 2. 后续请求直接携带 1.98.0，不再触发 403。
+	resp2, err := http.Post(gw.URL+"/v1/chat/completions", "application/json",
+		strings.NewReader(`{"model":"deepseek/deepseek-v4.1-flash","stream":false,"messages":[{"role":"user","content":"hi2"}]}`))
+	if err != nil {
+		t.Fatalf("POST 2 failed: %v", err)
+	}
+	resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on follow-up request, got %d", resp2.StatusCode)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seenVersions) != 3 || seenVersions[0] != "1.96.2" || seenVersions[1] != "1.98.0" || seenVersions[2] != "1.98.0" {
+		t.Fatalf("unexpected upstream version sequence: %v", seenVersions)
+	}
+}
+
+func TestUpgradeRequiredNoInfiniteRetryWhenAlreadySatisfied(t *testing.T) {
+	var hits int
+	srv, _, gw, cleanup := setupTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = io.WriteString(w, `{"success":false,"error":{"code":"upgrade_required","status":403,"minVersion":"1.96.0"}}`)
+	})
+	defer cleanup()
+
+	srv.UpdateConfig(config.Config{CommandCodeVersion: "1.96.2"})
+	resp, err := http.Post(gw.URL+"/v1/chat/completions", "application/json",
+		strings.NewReader(`{"model":"deepseek/deepseek-v4.1-flash","stream":false,"messages":[{"role":"user","content":"hi"}]}`))
+	if err != nil {
+		t.Fatalf("POST failed: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 passthrough when minVersion already satisfied, got %d", resp.StatusCode)
+	}
+	if hits != 1 {
+		t.Fatalf("expected exactly 1 upstream attempt without retry loop, got %d", hits)
+	}
+}
