@@ -18,6 +18,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"cmdc-proxy/internal/config"
 )
 
 const (
@@ -88,7 +90,7 @@ func NewClient(cliVersion string) *Client {
 // DetectCLIVersion 从本机已安装的 command-code npm 包读取版本号；若未找到或低于最低支持版本则返回有效兜底版本。
 func DetectCLIVersion(fallback string) string {
 	fallback = strings.TrimSpace(fallback)
-	if fallback == "" || isVersionBelow(fallback, MinSupportedCLIVer) {
+	if fallback == "" || config.CompareSemver(fallback, MinSupportedCLIVer) < 0 {
 		fallback = DefaultCLIVer
 	}
 	for _, p := range cliPackageCandidates() {
@@ -101,7 +103,7 @@ func DetectCLIVersion(fallback string) string {
 		}
 		if json.Unmarshal(raw, &pkg) == nil {
 			ver := strings.TrimSpace(pkg.Version)
-			if ver != "" && !isVersionBelow(ver, MinSupportedCLIVer) {
+			if ver != "" && config.CompareSemver(ver, MinSupportedCLIVer) >= 0 {
 				return ver
 			}
 		}
@@ -167,9 +169,9 @@ func (c *Client) Generate(ctx context.Context, apiKey string, payload any, meta 
 		return nil, err
 	}
 	ver := strings.TrimSpace(meta.CLIVersion)
-	if ver == "" || isVersionBelow(ver, MinSupportedCLIVer) {
+	if ver == "" || config.CompareSemver(ver, MinSupportedCLIVer) < 0 {
 		ver = c.cliVersion()
-		if ver == "" || isVersionBelow(ver, MinSupportedCLIVer) {
+		if ver == "" || config.CompareSemver(ver, MinSupportedCLIVer) < 0 {
 			ver = DefaultCLIVer
 		}
 	}
@@ -283,7 +285,7 @@ func (c *Client) FetchQuota(ctx context.Context, apiKey string) QuotaInfo {
 	defer cancel()
 
 	ver := c.cliVersion()
-	if ver == "" || isVersionBelow(ver, MinSupportedCLIVer) {
+	if ver == "" || config.CompareSemver(ver, MinSupportedCLIVer) < 0 {
 		ver = DefaultCLIVer
 	}
 
@@ -572,49 +574,6 @@ func ParseUpstreamError(status int, body []byte) (code string, minVersion string
 		message = fmt.Sprintf("%s (minVersion: %s)", message, minVersion)
 	}
 	return code, minVersion, message
-}
-
-func isVersionBelow(ver, minVer string) bool {
-	a, okA := parseSemverTriplet(ver)
-	b, okB := parseSemverTriplet(minVer)
-	if !okA || !okB {
-		return true
-	}
-	for i := 0; i < 3; i++ {
-		if a[i] != b[i] {
-			return a[i] < b[i]
-		}
-	}
-	return false
-}
-
-func parseSemverTriplet(v string) ([3]int, bool) {
-	var out [3]int
-	v = strings.TrimPrefix(strings.TrimSpace(v), "v")
-	if v == "" {
-		return out, false
-	}
-	if idx := strings.IndexAny(v, "-+"); idx >= 0 {
-		v = v[:idx]
-	}
-	parts := strings.Split(v, ".")
-	if len(parts) < 2 || len(parts) > 3 {
-		return out, false
-	}
-	for i := 0; i < len(parts); i++ {
-		n := 0
-		if parts[i] == "" {
-			return out, false
-		}
-		for _, ch := range parts[i] {
-			if ch < '0' || ch > '9' {
-				return out, false
-			}
-			n = n*10 + int(ch-'0')
-		}
-		out[i] = n
-	}
-	return out, true
 }
 
 func clamp01(v float64) float64 {
