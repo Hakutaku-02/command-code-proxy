@@ -114,3 +114,49 @@ func TestNormalizeUpgradesLegacyCLIVersion(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadUpgradesStaleCommandCodeVersion(t *testing.T) {
+	dir := t.TempDir()
+	stale := `{"listen_host":"127.0.0.1","port":11459,"command_code_version":"1.62.1"}`
+	if err := os.WriteFile(filepath.Join(dir, configFileName), []byte(stale), 0o600); err != nil {
+		t.Fatalf("write stale config: %v", err)
+	}
+	loaded, err := Load(dir)
+	if err != nil {
+		t.Fatalf("Load stale config failed: %v", err)
+	}
+	if loaded.CommandCodeVersion != DefaultCCVersion {
+		t.Fatalf("expected stale version upgraded to %q, got %q", DefaultCCVersion, loaded.CommandCodeVersion)
+	}
+
+	// 已高于内置默认版本的配置应保持不变。
+	newer := `{"listen_host":"127.0.0.1","port":11459,"command_code_version":"2.1.0"}`
+	if err := os.WriteFile(filepath.Join(dir, configFileName), []byte(newer), 0o600); err != nil {
+		t.Fatalf("write newer config: %v", err)
+	}
+	loadedNewer, err := Load(dir)
+	if err != nil {
+		t.Fatalf("Load newer config failed: %v", err)
+	}
+	if loadedNewer.CommandCodeVersion != "2.1.0" {
+		t.Fatalf("expected newer version preserved as 2.1.0, got %q", loadedNewer.CommandCodeVersion)
+	}
+}
+
+func TestCompareSemverAndNormalize(t *testing.T) {
+	if CompareSemver("1.62.1", "1.96.2") >= 0 {
+		t.Fatalf("expected 1.62.1 < 1.96.2")
+	}
+	if CompareSemver("1.100.0", "1.96.2") <= 0 {
+		t.Fatalf("expected 1.100.0 > 1.96.2")
+	}
+	if CompareSemver("v1.96.2", "1.96.2") != 0 {
+		t.Fatalf("expected v1.96.2 == 1.96.2")
+	}
+	if got, ok := NormalizeSemver(" v1.97.0 "); !ok || got != "1.97.0" {
+		t.Fatalf("NormalizeSemver failed: got=%q ok=%v", got, ok)
+	}
+	if _, ok := NormalizeSemver("not-a-version"); ok {
+		t.Fatalf("expected invalid semver to return ok=false")
+	}
+}

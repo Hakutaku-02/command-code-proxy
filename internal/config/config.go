@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 )
 
@@ -50,54 +51,91 @@ func (c *Config) Normalize() {
 	if c.Port <= 0 || c.Port > 65535 {
 		c.Port = DefaultPort
 	}
-	if strings.TrimSpace(c.CommandCodeVersion) == "" || isVersionBelow(c.CommandCodeVersion, MinSupportedCCVersion) {
+	if norm, ok := NormalizeSemver(c.CommandCodeVersion); !ok || CompareSemver(norm, MinSupportedCCVersion) < 0 {
 		c.CommandCodeVersion = DefaultCCVersion
 	} else {
-		c.CommandCodeVersion = strings.TrimSpace(c.CommandCodeVersion)
+		c.CommandCodeVersion = norm
 	}
 }
 
-func isVersionBelow(ver, minVer string) bool {
-	a, okA := parseSemverTriplet(ver)
-	b, okB := parseSemverTriplet(minVer)
-	if !okA || !okB {
-		return true
+// NormalizeSemver 校验并规范化 x.y.z 形式的版本号（允许前导 v 与预发布后缀）。
+func NormalizeSemver(v string) (string, bool) {
+	s := strings.TrimSpace(v)
+	s = strings.TrimPrefix(strings.TrimPrefix(s, "v"), "V")
+	if _, _, ok := parseSemver(s); !ok {
+		return "", false
+	}
+	return s, true
+}
+
+// CompareSemver 按语义化版本比较 a 与 b（a < b 返回 -1，相等返回 0，a > b 返回 1）。
+// 若任一版本号无法解析，则按非合法版本低于合法版本处理。
+func CompareSemver(a, b string) int {
+	pa, preA, okA := parseSemver(a)
+	pb, preB, okB := parseSemver(b)
+	switch {
+	case !okA && !okB:
+		return strings.Compare(strings.TrimSpace(a), strings.TrimSpace(b))
+	case !okA:
+		return -1
+	case !okB:
+		return 1
 	}
 	for i := 0; i < 3; i++ {
-		if a[i] != b[i] {
-			return a[i] < b[i]
+		if pa[i] < pb[i] {
+			return -1
+		}
+		if pa[i] > pb[i] {
+			return 1
 		}
 	}
-	return false
+	switch {
+	case preA == "" && preB == "":
+		return 0
+	case preA == "":
+		return 1
+	case preB == "":
+		return -1
+	default:
+		return strings.Compare(preA, preB)
+	}
 }
 
-func parseSemverTriplet(v string) ([3]int, bool) {
-	var out [3]int
-	v = strings.TrimPrefix(strings.TrimSpace(v), "v")
-	if v == "" {
-		return out, false
+func parseSemver(v string) ([3]int, string, bool) {
+	var parts [3]int
+	s := strings.TrimSpace(v)
+	s = strings.TrimPrefix(strings.TrimPrefix(s, "v"), "V")
+	if s == "" {
+		return parts, "", false
 	}
-	if idx := strings.IndexAny(v, "-+"); idx >= 0 {
-		v = v[:idx]
+	if idx := strings.IndexByte(s, '+'); idx >= 0 {
+		s = s[:idx]
 	}
-	parts := strings.Split(v, ".")
-	if len(parts) < 2 || len(parts) > 3 {
-		return out, false
+	var pre string
+	if idx := strings.IndexByte(s, '-'); idx >= 0 {
+		pre = s[idx+1:]
+		s = s[:idx]
 	}
-	for i := 0; i < len(parts); i++ {
-		n := 0
-		if parts[i] == "" {
-			return out, false
+	segs := strings.Split(s, ".")
+	if len(segs) < 2 || len(segs) > 3 {
+		return parts, "", false
+	}
+	for i, seg := range segs {
+		if seg == "" {
+			return parts, "", false
 		}
-		for _, ch := range parts[i] {
-			if ch < '0' || ch > '9' {
-				return out, false
+		for j := 0; j < len(seg); j++ {
+			if seg[j] < '0' || seg[j] > '9' {
+				return parts, "", false
 			}
-			n = n*10 + int(ch-'0')
 		}
-		out[i] = n
+		n, err := strconv.Atoi(seg)
+		if err != nil {
+			return parts, "", false
+		}
+		parts[i] = n
 	}
-	return out, true
+	return parts, pre, true
 }
 
 // ResolveDir 返回配置根目录，优先读取 CMDC_PAK_CONFIG_DIR（方便测试隔离），
