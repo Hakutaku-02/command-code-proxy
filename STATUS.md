@@ -3,7 +3,7 @@
 ## 一、架构健康度
 
 - **模块总数**：9 个（`main` 入口 + 8 个内部包：`internal/config`、`internal/accounts`、`internal/models`、`internal/cc`、`internal/stats`、`internal/logging`、`internal/proxy`、`internal/app`）
-- **依赖关系**：单向无环（`app` -> `config` / `accounts` / `models` / `cc` / `stats` / `logging` / `proxy`；`proxy` -> `accounts` / `cc` / `config` / `logging` / `models` / `stats`；底层包互不反向依赖，`logging` 仅依赖 Go 标准库）
+- **依赖关系**：单向无环（`app` -> `config` / `accounts` / `models` / `cc` / `stats` / `logging` / `proxy`；`proxy` -> `accounts` / `cc` / `config` / `logging` / `models` / `stats`；`cc` -> `config`；`config` / `logging` 仅依赖 Go 标准库，各包无循环依赖）
 - **违规跨模块调用**：0 处
 
 ## 二、本次变更影响范围
@@ -39,7 +39,7 @@
   23. 接入 Matt Pocock 工程技能套件（`/setup-matt-pocock-skills`）：确立本仓库的议题追踪为 GitHub Issues（`Hakutaku-02/command-code-proxy`，经 `gh` CLI），triage 五档标签沿用默认角色名并已全部在远端创建（`needs-triage`、`needs-info`、`ready-for-agent`、`ready-for-human`，`wontfix` 复用仓库原有标签），领域文档采用单上下文布局（根目录 `GLOSSARY.md` + `docs/adr/`）。本机已安装 GitHub CLI 2.106.0 并完成 `hakutaku-02` 账号登录。该套配置属于本机环境私有约定，`AGENTS.md` 与 `docs/agents/` 已写入 `.gitignore` 并从 Git 索引移除（磁盘文件保留），不入库、不参与版本分发。
   24. 修复安装版多次点击快捷方式出现多个实例的问题（`internal/app/gui.go`）：`Run()` 最开头先 `SetName(appName)` 再 `RequestSingleInstanceLock()`，第二次启动仅把命令行转发给已有实例后返回 false 并立即退出，避免多进程并发读写同一配置目录、日志文件与争抢 11459 端口；新增 `appName` 常量承载锁身份（刻意不复用 `displayName`，改品牌名不改变锁标识），并注册 `OnSecondInstance` 把已有窗口唤回前台、`showWindow` 补最小化还原。实机回归：连续三次启动后仅保留 1 个进程，第 2、3 次均在 82ms 内自行退出，`go test ./...` 全绿。
   25. 新增并美化根目录 `README.md`：采用居中 Logo/徽章/锚点导航头部、Mermaid 工作原理图、结构化表格（核心特性/五大桌面页签/默认模型/打包产物/数据路径）、折叠式目录树及 GitHub Alert 提示块，完整说明项目与产品显示名关系（`cmdc-proxy` / `Parcel`）、OpenAI 兼容接口能力、快速上手与已知限制。
-  26. 对齐 `command-code@1.96.2` 迁移至 Command Code API v1（`internal/config/config.go`、`internal/cc/client.go`、`internal/proxy/{translate,server}.go`）：将上游端点由 `/alpha/*` 迁至 `/v1/generate`、`/v1/whoami`、`/v1/billing/credits` 与 `/v1/billing/subscriptions`（支持 `orgId` 透传）；将最低/默认 CLI 版本基线升至 `1.96.0` / `1.96.2` 并自动升级旧配置与跳过低于 `1.96.0` 的本机 CLI，补充 `NPM_CONFIG_PREFIX` 与 `PATH` 路径探测；新增 `x-cli-surface: cli`、移除废弃的 `x-co-flag`、在 `/v1/generate` 顶层对齐 `memory: null` 与 UUID `threadId`，并增强 `403 upgrade_required` 等上游 JSON 错误解析。
+  26. 对齐 `command-code@1.96.2` 迁移至 Command Code API v1，并补充 `403 upgrade_required` 运行期自动升级重放（`internal/config/config.go`、`internal/cc/client.go`、`internal/proxy/{translate,server}.go`、`internal/app/gui.go`）：将上游端点由 `/alpha/*` 迁至 `/v1/generate`、`/v1/whoami`、`/v1/billing/credits` 与 `/v1/billing/subscriptions`（支持 `orgId` 透传）；将最低/默认 CLI 版本基线升至 `1.96.0` / `1.96.2` 并统一以 `config.NormalizeSemver` / `config.CompareSemver` 自动抬升旧配置与跳过低于 `1.96.0` 的本机 CLI（启动探测仅升不降）；在代理服务端识别上游 `403 upgrade_required` 中的更高 `minVersion`，自动更新运行期配置、持久化写盘、记录 `proxy.version` 日志并重放当前请求一次；同时在 `/v1/generate` 补齐 `x-cli-surface: cli`、`memory: null`、UUID `threadId` 与上游 JSON 错误透传。
 - **涉及的文件**：
   - `README.md`
   - `main.go`
@@ -54,7 +54,7 @@
   - `internal/app/{gui.go,model_picker.go,overview_charts.go,stats_view.go,logs_view.go,stats_view_test.go,logs_view_test.go}`
   - `go.mod`、`go.sum`、`.gitignore`、`STATUS.md`
   - `AGENTS.md`、`docs/agents/{issue-tracker,triage-labels,domain}.md`（本机私有，已由 `.gitignore` 排除入库）
-- **接口契约变化**：外部 HTTP 接口无变化；上游客户端转发路径迁至 `/v1/*`（`memory: null`、UUID `threadId`、`x-cli-surface: cli`），`config.Normalize()` 会自动将低于 `1.96.0` 的已存 `command_code_version` 升至 `1.96.2`；内部 `proxy.Server.Snapshot()` 简化为仅返回 `Stats`，日志读写统一由 `logging.Store` 承载，回读历史日志文件时自动跳过不含 `kind` 的旧格式行。
+- **接口契约变化**：外部 HTTP 接口无变化；上游客户端转发路径迁至 `/v1/*`（`memory: null`、UUID `threadId`、`x-cli-surface: cli`），`config.Normalize()` 会自动将低于 `1.96.0` 的已存 `command_code_version` 升至 `1.96.2` 并新增公开版本工具函数 `config.NormalizeSemver` / `config.CompareSemver`；`proxy.Server` 新增 `SetOnVersionUpgrade` 回调；内部 `proxy.Server.Snapshot()` 简化为仅返回 `Stats`，日志读写统一由 `logging.Store` 承载，回读历史日志文件时自动跳过不含 `kind` 的旧格式行。
 
 ## 三、已知风险点
 
@@ -66,5 +66,5 @@
 
 ## 四、下次最该做的事
 
-1. 重新运行 `.\build.ps1 -Target all` 产出含单实例修复的便携版与安装包，安装后实机验证：窗口隐藏到托盘时点击桌面快捷方式应把已有窗口唤回前台，且任务管理器中始终只有一个 `cmdc-proxy.exe`。
+1. 重新运行 `.\build.ps1 -Target all` 产出包含 API v1 迁移、单实例修复与 `403 upgrade_required` 自动升级重放的便携版与安装包，实机验证：旧配置 `"command_code_version": "1.62.1"` 环境下可直接以 `1.96.2` 放行，窗口隐藏到托盘时点击快捷方式可唤回已有窗口且仅保留一个 `cmdc-proxy.exe`。
 2. 关闭正在运行的 `cmdc-proxy.exe`（若有）后运行 `.\build.ps1` 重新编译双版本产物，实机验证界面 5 分钟同步、静默刷新、更新时间展示与代理默认关闭启动，再按需排期处理剩余理论/可选项（如 OAuth `/callback/complete` 的 `state` 校验、`gui.go` 托盘读取状态加锁）。
